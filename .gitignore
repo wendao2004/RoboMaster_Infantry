@@ -1,0 +1,32 @@
+# Keil / MDK build output
+OBJ/
+*.axf
+*.hex
+*.htm
+*.lnp
+*.map
+*.sct
+*.dep
+*.crf
+*.o
+*.d
+*.lst
+
+# Keil user/session/debug files
+*.uvopt
+*.uvoptx
+*.uvguix.*
+*.dbgconf
+*.bak
+*.tmp
+*.log
+USER/DebugConfig/
+USER/RTE/
+
+# IDE local settings
+.vscode/
+
+# Common OS/editor files
+.DS_Store
+Thumbs.db
+__pycache__/
