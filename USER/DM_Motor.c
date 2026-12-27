@@ -41,11 +41,18 @@ static float dm_uint_to_float(int x_int, float x_min, float x_max, int bits)
  ***************************************************************************************************/
 static void DM_SendFrame(u16 can_id, u8 *data)
 {
-	/* 非阻塞: 写邮箱即返, 不等待发送完成; 统计无空闲邮箱(0xFF)的丢弃次数 */
-	if (CAN1_Tx_Msg(can_id, 0, 0, 8, data) == 0xFF)
-		DM_TxErrCnt++;
-	else
-		DM_TxOkCnt++;
+	/* CAN1 上有 4底盘+Yaw 的1kHz帧, 邮箱偶尔全满; 关键DM帧稍作重试等空邮箱,
+	 * 仍无则计一次失败(丢弃). 有界重试约0.3ms, 不影响1ms控制周期. */
+	u16 tries;
+	for (tries = 0; tries < 3000; tries++)
+	{
+		if (CAN1_Tx_Msg(can_id, 0, 0, 8, data) != 0xFF)
+		{
+			DM_TxOkCnt++;
+			return;
+		}
+	}
+	DM_TxErrCnt++;
 }
 
 void DM_CAN1_Send(u16 can_id, u8 *data)
@@ -168,11 +175,20 @@ void DM_Probe_Step(void)
 	if(++t>=100)
 	{
 		t=0;
+		/* 1) 已知ID(0x10)每100ms都直接发: 清错+使能+零力矩。
+		 *    以前要等0x00~0x3F轮询6.4s才轮到一次, 且CAN1高负载下丢帧时更容易漏掉。 */
+		DM_SendFrame(DM2325_CAN_ID, clr);
+		DM_SendFrame(DM2325_CAN_ID, en);
+		DM_SendFrame(DM2325_CAN_ID, zero);
+		/* 2) 未知ID扫描 0x00~0x3F (跳过已单独发送的0x10) */
 		if(DM_Scan_Cur==0xFFFF) DM_Scan_Cur=0;
 		else { DM_Scan_Cur++; if(DM_Scan_Cur>0x3F) DM_Scan_Cur=0; }
 		id=DM_Scan_Cur;
-		DM_SendFrame(id, clr);
-		DM_SendFrame(id, en);
-		DM_SendFrame(id, zero);
+		if(id != DM2325_CAN_ID)
+		{
+			DM_SendFrame(id, clr);
+			DM_SendFrame(id, en);
+			DM_SendFrame(id, zero);
+		}
 	}
 }

@@ -160,6 +160,9 @@ float Dial_PID_output = 0;
 
 float DialSpeedLevel_Tab[3] = {50.0f, 80.0f, 100.0f};
 
+/* 退弹: S2(右拨杆)拨到下位(值2)时拨盘反转, 速度rad/s(负=反转); 任意挡位生效, 可在【参数】里调 */
+#define DIAL_RETRACT_SPEED   (-50.0f)
+
 /* 拨盘控制/反馈帧发送间隔(ms): CAN1已接近满负载, 默认5ms(200Hz), 见Shoot_Control */
 #define DM_SEND_DIV 5
 
@@ -370,20 +373,36 @@ void Shoot_Control(void)
 		}
 		else
 		{
-			/* Priority 1: Dial wheel controls magazine (S1=2 + wheel down) */
-			if(DialSW_Active && FrictionSW == 2)
+			/* Priority 0: S2(右拨杆)拨到下位(值2) → 拨盘反转退弹(任意挡位生效, 摩擦轮状态不变) */
 			{
-				/* Map wheel position (0~400) to dial speed: lower=faster */
-				float ratio = (400.0f - (float)ShootSW) / 400.0f;
-				if(ratio < 0.0f) ratio = 0.0f;
-				if(ratio > 1.0f) ratio = 1.0f;
-				Dial_SetSpeed = ratio * DialSpeedLevel_Tab[Level_set];
+				static u8 retract_prev = 0;
+				u8 retract_now = (RC_CtrlData.rc_s2 == 2) ? 1 : 0;
+				if(retract_now && !retract_prev)
+				{
+					/* 进入退弹: 清PID积分与上次误差, 反转起步干净 */
+					Dial_PID_iout = 0.0f;
+					Dial_PID_last_error = 0.0f;
+				}
+				retract_prev = retract_now;
+				if(retract_now)
+				{
+					Dial_SetSpeed = DIAL_RETRACT_SPEED;
+				}
+				/* Priority 1: Dial wheel controls magazine (S1=2 + wheel down) */
+				else if(DialSW_Active && FrictionSW == 2)
+				{
+					/* Map wheel position (0~400) to dial speed: lower=faster */
+					float ratio = (400.0f - (float)ShootSW) / 400.0f;
+					if(ratio < 0.0f) ratio = 0.0f;
+					if(ratio > 1.0f) ratio = 1.0f;
+					Dial_SetSpeed = ratio * DialSpeedLevel_Tab[Level_set];
+				}
+				/* Priority 2: Normal shoot mode (PC left click or S1=2 auto) */
+				else if(ShootSW>=1200 && FrictionSW!=1)
+					Dial_SetSpeed = DialSpeedLevel_Tab[Level_set];
+				else
+					Dial_SetSpeed = 0;
 			}
-			/* Priority 2: Normal shoot mode (PC left click or S1=2 auto) */
-			else if(ShootSW>=1200 && FrictionSW!=1)
-				Dial_SetSpeed = DialSpeedLevel_Tab[Level_set];
-			else
-				Dial_SetSpeed = 0;
 
 			if(DM2325_Dial.Status != 1)
 			{
