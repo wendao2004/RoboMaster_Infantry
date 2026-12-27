@@ -12,6 +12,8 @@
  * 电机状态变量定义
  ***************************************************************************************************/
 DM_Motor_t DM2325_Dial = {0};
+u16 DM_TxOkCnt = 0;
+u16 DM_TxErrCnt = 0;
 
 /***************************************************************************************************
  * 函数名称: dm_float_to_uint
@@ -37,11 +39,26 @@ static float dm_uint_to_float(int x_int, float x_min, float x_max, int bits)
  * 函数名称: DM_CAN1_Send
  * 功能描述: 通过CAN1发送数据到达妙电机
  ***************************************************************************************************/
+static void DM_SendFrame(u16 can_id, u8 *data)
+{
+	/* CAN1 上有 4底盘+Yaw 的1kHz帧, 邮箱偶尔全满; 关键DM帧稍作重试等空邮箱,
+	 * 仍无则计一次失败(丢弃). 有界重试约0.3ms, 不影响1ms控制周期. */
+	u16 tries;
+	for (tries = 0; tries < 3000; tries++)
+	{
+		if (CAN1_Tx_Msg(can_id, 0, 0, 8, data) != 0xFF)
+		{
+			DM_TxOkCnt++;
+			return;
+		}
+	}
+	DM_TxErrCnt++;
+}
+
 void DM_CAN1_Send(u16 can_id, u8 *data)
 {
-	/* 非阻塞: 写邮箱即返, 不等待发送完成 */
-	/* DM拨盘与Pitch同在CAN2(PB5/PB6): 只走CAN2, 避免污染CAN1 */
-	CAN2_Tx_Msg(can_id, 0, 0, 8, data);
+	/* 拨盘DM2325已单独接到CAN1(PD0/PD1), 与底盘/Yaw同总线; 反馈0x20在CAN1_RX0解析 */
+	DM_SendFrame(can_id, data);
 }
 
 /***************************************************************************************************
@@ -69,11 +86,23 @@ void DM2325_Disable(void)
 }
 
 /***************************************************************************************************
+ * 函数名称: DM2325_ClearError
+ * 功能描述: 清除电机错误/保护状态(达妙特殊指令 0xFB), 故障红灯后先清错再使能
+ ***************************************************************************************************/
+void DM2325_ClearError(void)
+{
+	u8 cmd[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB};
+	DM_CAN1_Send(DM2325_CAN_ID, cmd);
+}
+
+/***************************************************************************************************
  * 函数名称: DM2325_Init
- * 功能描述: 初始化DM2325电机，发送多次使能命令确保电机进入工作状态
+ * 功能描述: 初始化DM2325电机，先清错再发送多次使能命令确保电机进入工作状态
  ***************************************************************************************************/
 void DM2325_Init(void)
 {
+	DM2325_ClearError();
+	delay_us(200);
 	DM2325_Enable();
 	delay_us(200);
 	DM2325_Enable();
@@ -128,23 +157,38 @@ void DM2325_DataProcess(u8 *data)
 	DM2325_Dial.OffLine    = 100;
 }
 
-/* ===== 拨盘未知CAN ID扫描(CAN2, 0x00~0x3F) =====
- * 拨盘离线时每100ms向一个候选ID发使能帧+零力矩MIT帧, 当前候选在日志[Dial] scan:打印 */
+/* ===== 拨盘未知CAN ID扫描(CAN1, 0x00~0x3F) =====
+ * 拨盘离线时每100ms向一个候选ID发: 清错(0xFB) + 使能(0xFC) + 零力矩MIT帧。
+ * 注意: MIT帧中力矩字段0原始值对应T_MIN(-10N·m), 真正零力矩要编码0x7FF(2047),
+ *       即字节6=0x07, 字节7=0xFF; 之前全0帧等于-10N·m满力矩, 命中电机ID时会猛打
+ *       把电机打进保护(可能红灯), 这里已修正。
+ * 当前候选在日志[Dial] scan:打印, 共支持32位发送计数tx/txe */
 u16 DM_Scan_Cur = 0xFFFF;
 void DM_Probe_Step(void)
 {
 	static u16 t=0;
+	u8 clr[8]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFB};
 	u8 en[8]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFC};
-	u8 zero[8]={0,0,0,0,0,0,0,0};
+	u8 zero[8]={0,0,0,0,0,0,0x07,0xFF};	/* MIT: p=0,v=0,kp=0,kd=0,t=0(0x7FF) */
 	u16 id;
 	if(DM2325_Dial.OffLine>0) { DM_Scan_Cur=0xFFFF; t=0; return; }
 	if(++t>=100)
 	{
 		t=0;
+		/* 1) 已知ID(0x10)每100ms都直接发: 清错+使能+零力矩。
+		 *    以前要等0x00~0x3F轮询6.4s才轮到一次, 且CAN1高负载下丢帧时更容易漏掉。 */
+		DM_SendFrame(DM2325_CAN_ID, clr);
+		DM_SendFrame(DM2325_CAN_ID, en);
+		DM_SendFrame(DM2325_CAN_ID, zero);
+		/* 2) 未知ID扫描 0x00~0x3F (跳过已单独发送的0x10) */
 		if(DM_Scan_Cur==0xFFFF) DM_Scan_Cur=0;
 		else { DM_Scan_Cur++; if(DM_Scan_Cur>0x3F) DM_Scan_Cur=0; }
 		id=DM_Scan_Cur;
-		CAN2_Tx_Msg(id,0,0,8,en);
-		CAN2_Tx_Msg(id,0,0,8,zero);
+		if(id != DM2325_CAN_ID)
+		{
+			DM_SendFrame(id, clr);
+			DM_SendFrame(id, en);
+			DM_SendFrame(id, zero);
+		}
 	}
 }

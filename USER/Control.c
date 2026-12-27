@@ -52,17 +52,24 @@ u8 Tim3_Flag=0;
 #define YAW_ANGLE_MAX		8191
 #define FOLLOW_SPEED_MAX	3000
 
-/* Pitch 右摇杆线性力度控制 + 堵转保护 */
-#define PITCH_OUT_LIMIT    2700
-#define PITCH_FORCE_SCALE  100
+/* Pitch 右摇杆线性力度控制 + 堵转保护
+ * GM6020 0x1FF 帧为电压指令(-25000~+25000 ≈ -24V~+24V):
+ * 原 100×Rc1 限幅 2700(≈2.6V) 太弱顶不到限位; 300/8000 又太猛会把云台压死在
+ * 下限(反向推杆时程锁不解开导致上不来)。现取中间值 220×Rc1 限幅 6000(≈5.8V)，
+ * 松杆保持/斜坡/堵转阈值按比例配套；堵转锁改为支持"摇杆反向立即解锁"。 */
+#define PITCH_OUT_LIMIT    6000
+#define PITCH_FORCE_SCALE  220
 #define PITCH_HOLD_KP      2
-#define PITCH_HOLD_LIMIT   1500
+#define PITCH_HOLD_LIMIT   2800
 #define PITCH_HOLD_DEAD    10
-#define PITCH_OUT_RAMP     80
+#define PITCH_OUT_RAMP     150
 #define PITCH_STALL_MS     800
 #define PITCH_STALL_DIFF   15
-#define PITCH_STALL_MIN    300
+#define PITCH_STALL_MIN    660
 short int Sync_Center = CAR_HEAH_ANGLE;	/* 第二挡位云台相对底盘锁定中心(0-8191), 拨轮上推>1200锁定当前角度 */
+#define SYNC_CENTER_SAVE_DIFF  16	/* 锁定中心与已存中心差>=16 ticks(约0.7°)才写Flash, 避免每次上推都阻塞擦写 */
+u16 Sync_Lock_Cnt = 0;	/* 第二挡位拨轮锁中心触发次数 */
+u16 Sync_Save_Cnt = 0;	/* 实际擦写Flash保存中心次数 */
 
 /* 第二挡位锁定中心掉电保存: 存放在扇区3(0x0800C000, 16KB, 固件未占用) */
 #define SYNC_CENTER_FLASH_ADDR  0x0800C000UL
@@ -72,19 +79,22 @@ extern u8 STMFLASH_EraseSector(u32 sector);
 static void Sync_Center_Load(void)
 {
     u32 w = STMFLASH_ReadWord(SYNC_CENTER_FLASH_ADDR);
-    if ((w & 0xFFFF0000UL) == SYNC_CENTER_MAGIC)
+    if ((w & 0xFFFF0000UL) == SYNC_CENTER_MAGIC && (w & 0xFFFFUL) <= 8191UL)
         Sync_Center = (short int)(w & 0xFFFF);
 }
 
-static void Sync_Center_Save(short int val)
+static u8 Sync_Center_Save(short int val)
 {
     u32 w = SYNC_CENTER_MAGIC | ((u32)val & 0xFFFF);
+    u8 res;
     STMFLASH_Unlock();
     FLASH->ACR &= ~(1u<<10);
-    STMFLASH_EraseSector(3);
-    STMFLASH_WriteWord(SYNC_CENTER_FLASH_ADDR, w);
+    res = STMFLASH_EraseSector(3);
+    if (res == 0)
+        res = STMFLASH_WriteWord(SYNC_CENTER_FLASH_ADDR, w);
     FLASH->ACR |= (1u<<10);
     STMFLASH_Lock();
+    return res;
 }
 
 /* ====== Mode 4: Gyro Disengage Constants ======
@@ -97,7 +107,30 @@ static void Sync_Center_Save(short int val)
 #define GYRO_RATE_KP             2.0f
 #define GYRO_RATE_KI             0.1f
 #define GYRO_RATE_KD             5.0f
-#define MOVE_SPEED_SCALE         3
+
+/* ===== 底盘线性油门 =====
+ * 摇杆(±CAR_STICK_FULL)乘以 MOVE_SPEED_SCALE 线性映射到轮速目标 rpm。
+ * CAR_SPEED_FULL_RPM=3300 远大于 M3508 24V 空载极速(~470rpm输出轴)，所以摇杆前段即能
+ * 给足扭矩/顶到极速(同原来的 Rc*3 手感; 想要更猛可把 MOVE_SPEED_SCALE 调大，目标会由 C620 电压封顶)。
+ * CAR_SPEED_FULL_RPM=600 时手感太"肉"(半杆才 300rpm 目标、拐弯无力)，故按 5 倍行程映射。
+ * 注意赛规：极速/加速要遵守当赛季裁判系统的底盘功率上限与缓冲能量，切忌为提速关闭/放大
+ * 下面的功率限制(见 Car_PowLevel_Tab)；超过功率上限会被判罚甚至断电。 */
+#define CAR_STICK_FULL       660     /* 摇杆满行程(±，ch2/ch3原始通道范围) */
+#define MOVE_SPEED_SCALE     5       /* 原为3，现改5：满行程目标 = 660*5 = 3300 rpm */
+#define CAR_SPEED_FULL_RPM   (CAR_STICK_FULL * MOVE_SPEED_SCALE)
+#define CAR_SPEED_CMD_LIMIT  16384   /* 目标转速限幅(C620/反馈量程) */
+
+static short int Car_Throttle_Map(short int stick)
+{
+	long v = (long)stick * CAR_SPEED_FULL_RPM;
+	if (v >= 0)
+		v = (v + CAR_STICK_FULL / 2) / CAR_STICK_FULL;   /* 四舍五入 */
+	else
+		v = (v - CAR_STICK_FULL / 2) / CAR_STICK_FULL;
+	if (v > CAR_SPEED_CMD_LIMIT) v = CAR_SPEED_CMD_LIMIT;
+	if (v < -CAR_SPEED_CMD_LIMIT) v = -CAR_SPEED_CMD_LIMIT;
+	return (short int)v;
+}
 
 short int GyroMode_Ctrl_Set=0;
 short int GyroMode_Ctrl_Output=0;
@@ -126,6 +159,12 @@ float Dial_PID_last_error = 0;
 float Dial_PID_output = 0;
 
 float DialSpeedLevel_Tab[3] = {50.0f, 80.0f, 100.0f};
+
+/* 退弹: S2(右拨杆)拨到下位(值2)时拨盘反转, 速度rad/s(负=反转); 任意挡位生效, 可在【参数】里调 */
+#define DIAL_RETRACT_SPEED   (-50.0f)
+
+/* 拨盘控制/反馈帧发送间隔(ms): CAN1已接近满负载, 默认5ms(200Hz), 见Shoot_Control */
+#define DM_SEND_DIV 5
 
 u16 DM2325_ReEnable_Cnt = 0;
 
@@ -157,6 +196,7 @@ void TIM3_IRQHandler(void)
 		else{}
 		/* Cloud motor offline countdown */
 		if(CAN_CloudMotor_OffLine[0]>0)CAN_CloudMotor_OffLine[0]--;
+		if(CAN_CloudMotor_OffLine[1]>0)CAN_CloudMotor_OffLine[1]--;
 		else {}
 		/* Shoot motor offline countdown */
 		if(CAN_ShootMotor_OffLine[0]>0)CAN_ShootMotor_OffLine[0]--;
@@ -308,57 +348,95 @@ void Shoot_Control(void)
 	if(PID_ShootMotor[0].OUT>16000)		PID_ShootMotor[0].OUT=16000;
 
 	/* === DM2325 Dial Motor Speed Control === */
-	if(RC_OffLine==0)
+	/* DM2325拨盘已单独改接到CAN1(与4×底盘M3508 + Yaw GM6020共享1Mbps总线)。
+	 * CAN1已有约7帧/ms(4底盘反馈+Yaw反馈+2帧控制), 若再以1kHz发拨盘控制帧(并返回0x20反馈)
+	 * 会超过总线带宽, 导致底盘/Yaw帧延迟或丢失; 因此拨盘按每DM_SEND_DIV ms发一帧(默认200Hz),
+	 * PID仍按1ms更新, 只是降低发送频率。如需满速率可把DM_SEND_DIV改为1。 */
 	{
-		DM2325_SetTorque(0);
-		Dial_PID_iout = 0;
-		Dial_PID_output = 0;
-	}
-	else
-	{
-		/* Priority 1: Dial wheel controls magazine (S1=2 + wheel down) */
-		if(DialSW_Active && FrictionSW == 2)
+		static u8 dm_send_div = 0;
+		u8 dm_send_now;
+		dm_send_div++;
+		if(dm_send_div >= DM_SEND_DIV)
 		{
-			/* Map wheel position (0~400) to dial speed: lower=faster */
-			float ratio = (400.0f - (float)ShootSW) / 400.0f;
-			if(ratio < 0.0f) ratio = 0.0f;
-			if(ratio > 1.0f) ratio = 1.0f;
-			Dial_SetSpeed = ratio * DialSpeedLevel_Tab[Level_set];
+			dm_send_div = 0;
+			dm_send_now = 1;
 		}
-		/* Priority 2: Normal shoot mode (PC left click or S1=2 auto) */
-		else if(ShootSW>=1200 && FrictionSW!=1)
-			Dial_SetSpeed = DialSpeedLevel_Tab[Level_set];
 		else
-			Dial_SetSpeed = 0;
-
-		if(DM2325_Dial.Status != 1)
 		{
-			DM2325_ReEnable_Cnt++;
-			if(DM2325_ReEnable_Cnt >= 200)
+			dm_send_now = 0;
+		}
+		if(RC_OffLine==0)
+		{
+			if(dm_send_now) DM2325_SetTorque(0);
+			Dial_PID_iout = 0;
+			Dial_PID_output = 0;
+		}
+		else
+		{
+			/* Priority 0: S2(右拨杆)拨到下位(值2) → 拨盘反转退弹(任意挡位生效, 摩擦轮状态不变) */
+			{
+				static u8 retract_prev = 0;
+				u8 retract_now = (RC_CtrlData.rc_s2 == 2) ? 1 : 0;
+				if(retract_now && !retract_prev)
+				{
+					/* 进入退弹: 清PID积分与上次误差, 反转起步干净 */
+					Dial_PID_iout = 0.0f;
+					Dial_PID_last_error = 0.0f;
+				}
+				retract_prev = retract_now;
+				if(retract_now)
+				{
+					Dial_SetSpeed = DIAL_RETRACT_SPEED;
+				}
+				/* Priority 1: Dial wheel controls magazine (S1=2 + wheel down) */
+				else if(DialSW_Active && FrictionSW == 2)
+				{
+					/* Map wheel position (0~400) to dial speed: lower=faster */
+					float ratio = (400.0f - (float)ShootSW) / 400.0f;
+					if(ratio < 0.0f) ratio = 0.0f;
+					if(ratio > 1.0f) ratio = 1.0f;
+					Dial_SetSpeed = ratio * DialSpeedLevel_Tab[Level_set];
+				}
+				/* Priority 2: Normal shoot mode (PC left click or S1=2 auto) */
+				else if(ShootSW>=1200 && FrictionSW!=1)
+					Dial_SetSpeed = DialSpeedLevel_Tab[Level_set];
+				else
+					Dial_SetSpeed = 0;
+			}
+
+			if(DM2325_Dial.Status != 1)
+			{
+				DM2325_ReEnable_Cnt++;
+				if(DM2325_ReEnable_Cnt >= 200)
+				{
+					if(dm_send_now)
+					{
+						DM2325_ReEnable_Cnt = 0;
+						DM2325_ClearError();	/* 离线/故障时先清错再使能 */
+						DM2325_Enable();
+					}
+				}
+				if(dm_send_now) DM2325_SetTorque(0);
+			}
+			else
 			{
 				DM2325_ReEnable_Cnt = 0;
-				DM2325_Enable();
+
+				float pout, dout;
+				Dial_PID_error = Dial_SetSpeed - DM2325_Dial.Speed;
+				pout = Dial_PID_P * Dial_PID_error;
+				Dial_PID_iout += Dial_PID_I * Dial_PID_error;
+				if(Dial_PID_iout > 3.0f) Dial_PID_iout = 3.0f;
+				if(Dial_PID_iout < -3.0f) Dial_PID_iout = -3.0f;
+				dout = Dial_PID_D * (Dial_PID_error - Dial_PID_last_error);
+				Dial_PID_last_error = Dial_PID_error;
+				Dial_PID_output = pout + Dial_PID_iout + dout;
+
+				if(Dial_PID_output > DM2325_TMAX) Dial_PID_output = DM2325_TMAX;
+				if(Dial_PID_output < DM2325_TMIN) Dial_PID_output = DM2325_TMIN;
+
+				if(dm_send_now) DM2325_SetTorque(Dial_PID_output);
 			}
-			DM2325_SetTorque(0);
-		}
-		else
-		{
-			DM2325_ReEnable_Cnt = 0;
-
-			float pout, dout;
-			Dial_PID_error = Dial_SetSpeed - DM2325_Dial.Speed;
-			pout = Dial_PID_P * Dial_PID_error;
-			Dial_PID_iout += Dial_PID_I * Dial_PID_error;
-			if(Dial_PID_iout > 3.0f) Dial_PID_iout = 3.0f;
-			if(Dial_PID_iout < -3.0f) Dial_PID_iout = -3.0f;
-			dout = Dial_PID_D * (Dial_PID_error - Dial_PID_last_error);
-			Dial_PID_last_error = Dial_PID_error;
-			Dial_PID_output = pout + Dial_PID_iout + dout;
-
-			if(Dial_PID_output > DM2325_TMAX) Dial_PID_output = DM2325_TMAX;
-			if(Dial_PID_output < DM2325_TMIN) Dial_PID_output = DM2325_TMIN;
-
-			DM2325_SetTorque(Dial_PID_output);
 		}
 	}
 }
@@ -395,10 +473,10 @@ int CHPow_Temp[4]={0,0,0,0};
  *        3 = PID follow-angle (RotateSW=3)
  *        4 = Gyro disengage with field-oriented kinematics (RotateSW=4, NEW)
  */
-/* ===== 第二挡位: 右摇杆左右(ch0) -> 底盘转向 ===== */
-#define SYNC_TURN_SCALE  40
+/* ===== 第二挡位: 右摇杆左右(ch0) -> 底盘转向 =====
+ * 注意: Rc0 = rc_ch0/24 已经除过24, 不能直接喂给满行程±660的线性油门映射(会小24倍导致拐不动弯);
+ * 这里直接用原始通道值 RC_CtrlData.rc_ch0(±660) 走与第一挡位旋转相同的油门映射。 */
 #define SYNC_TURN_DIR    -1     /* 方向反了就改成 +1 */
-#define SYNC_TURN_MAX    1500
 
 short int Sync_Control(void)
 {
@@ -406,10 +484,8 @@ short int Sync_Control(void)
 	/* 第二挡位拨轮处于极端位置(校准/掉头操作)时, 禁止底盘转向输出 */
 	if(RC_CtrlData.rc_wheel>1200 || (RC_CtrlData.rc_wheel<400 && RC_CtrlData.rc_wheel!=0))
 		return 0;
-	out=(short int)(Rc0*SYNC_TURN_SCALE);
-	out=(short int)(out*SYNC_TURN_DIR);
-	if(out>SYNC_TURN_MAX) out=SYNC_TURN_MAX;
-	if(out<-SYNC_TURN_MAX) out=-SYNC_TURN_MAX;
+	out = Car_Throttle_Map(RC_CtrlData.rc_ch0);
+	out = (short int)(out * SYNC_TURN_DIR);
 	return out;
 }
 
@@ -461,12 +537,12 @@ void Car_Control(void)
 		if(RC_CtrlData.rc_wheel>1200 || (RC_CtrlData.rc_wheel<400 && RC_CtrlData.rc_wheel!=0))
 			Move_Transfrom(0, 0, 0);
 		else
-			Move_Transfrom((short int)(Rc3 * MOVE_SPEED_SCALE), 0, Sync_Control());
+			Move_Transfrom(Car_Throttle_Map(Rc3), 0, Sync_Control());
 	}
 	else
 	{
-		/* 第一/第三挡位: 恢复旧代码控制效果 - 左摇杆前后(ch3)+旋转(ch2), 保留转头(180°)功能 */
-		Move_Transfrom((short int)(Rc3 * MOVE_SPEED_SCALE), 0, (short int)(Rc2 * MOVE_SPEED_SCALE));
+		/* 第一/第三挡位: 左摇杆前后(ch3)+旋转(ch2) 线性油门, 保留转头(180°)功能 */
+		Move_Transfrom(Car_Throttle_Map(Rc3), 0, Car_Throttle_Map(Rc2));
 	}
 
 	/* ===== Per-Motor PID Speed Loop ===== */
@@ -549,10 +625,12 @@ u8 cloud_Online_Delay=0;
 /* Shortest-path angle difference in degrees [-180, 180] for BMI088 Yaw */
 float Included_BMI088Angle(float BMI088Anglex)
 {
-		if(  	Yaw-BMI088Anglex 	<	 179.5f	)
-			if( 	 Yaw-BMI088Anglex 	>	 -179.5f )
-				return Yaw-BMI088Anglex;
-		return 359.0f+Yaw-BMI088Anglex;
+		float d = Yaw - BMI088Anglex;
+		/* 修正: 原实现超过 +179.5° 后返回 359+d(可达 538°)，-179.5° 又落到 +179.5° 反向，
+		 * 掉头第一拍误差巨大/方向错误。统一归一到 [-180,180]（目标角可超出 ±180，同样适用）。 */
+		if (d > 180.0f) d -= 360.0f;
+		else if (d < -180.0f) d += 360.0f;
+		return d;
 }
 
 short int Rc0_Temp=0;
@@ -568,6 +646,27 @@ static u8 pitch_cal_done = 0;
 
 void cloud_Control(void)
 {
+	/* Pitch 控制状态(原为块内static，提到函数顶部便于挡位切换/掉线重连时统一复位) */
+	static float pitch_f=0.0f;
+	static u8 pitch_f_init=0;
+	static short int pitch_last_out=0;
+	static short int hold_target=0;
+	static u8 hold_valid=0;
+	static u16 pitch_sat_ms=0;
+	static short int pitch_sat_act=0;
+	static u8 pitch_stalled=0;
+	static signed char pitch_stall_dir=0;	/* 堵转锁方向: +1向上/ -1向下, 反向推杆时可立即解锁 */
+	static u8 pitch_offline_reset=0;	/* RC掉线/重连或Flash冻结后: 复位斜坡/保持, 重新取Roll */
+	static u8 pitch_mode_reset=0;		/* 挡位切换: 只复位保持/堵转状态, 输出斜坡保持无扰 */
+	static u8 pitch_last_rotate=0xFF;
+
+	/* 挡位变化在函数最前面检测, 让Pitch块在同一拍就完成状态复位(而不是晚一拍) */
+	if (pitch_last_rotate != RotateSW)
+	{
+		pitch_last_rotate = RotateSW;
+		pitch_mode_reset = 1;
+	}
+
 	/* 上电后2.0~2.5s 取Roll均值作为水平零点; 期间Pitch输出强制0 */
 	if(pitch_cal_done==0)
 	{
@@ -590,6 +689,7 @@ void cloud_Control(void)
 		Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
 		Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
 		cloud_Online_Delay=100;
+		pitch_offline_reset=1;
 		return;
 	}
 	if(cloud_Online_Delay>0)
@@ -599,6 +699,7 @@ void cloud_Control(void)
 		PID_CloudMotor[0].OUT=0;				PID_CloudMotor[1].OUT=0;
 		PID_CloudMotor[0].error=0;			PID_CloudMotor[1].error=0;
 		PID_CloudMotor[0].Last_error=0;	PID_CloudMotor[1].Last_error=0;
+		pitch_offline_reset=1;
 		Set_CAN1_CloudMotor(0x1FF,0,0,PID_ShootMotor[0].OUT,0);
 		Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
 		return;
@@ -607,15 +708,35 @@ void cloud_Control(void)
 	/* PITCH (CAN2 GM6020): 右摇杆上下线性力度控制 + 松杆保持 + IMU角度堵转(限位)保护 */
 	if(pitch_cal_done)
 	{
-		static float pitch_f=0.0f;
-		static u8 pitch_f_init=0;
-		static short int pitch_last_out=0;
-		static short int hold_target=0;
-		static u8 hold_valid=0;
-		static u16 pitch_sat_ms=0;
-		static short int pitch_sat_act=0;
-		static u8 pitch_stalled=0;
 		short int act_now, out_cmd, diff_act;
+
+		if(pitch_offline_reset)
+		{
+			/* 掉线/重连/Flash冻结: 之前已向电机发0, 斜坡从0重新起步, 保持目标重新捕获 */
+			pitch_offline_reset=0;
+			pitch_f=Roll;
+			pitch_f_init=1;
+			pitch_last_out=0;
+			hold_valid=0;
+			pitch_sat_ms=0;
+			pitch_sat_act=0;
+			pitch_stalled=0;
+			pitch_stall_dir=0;
+		}
+		if(pitch_mode_reset)
+		{
+			/* 挡位切换: 丢弃上一挡位的软保持目标(改为在新挡位重新捕获);
+			 * 堵转锁只在摇杆回中时解除, 仍压杆时保留限位保护 */
+			pitch_mode_reset=0;
+			hold_valid=0;
+			pitch_sat_ms=0;
+			pitch_sat_act=0;
+			if(Rc1>=-1 && Rc1<=1)
+			{
+				pitch_stalled=0;
+				pitch_stall_dir=0;
+			}
+		}
 
 		if(pitch_f_init==0){pitch_f=Roll;pitch_f_init=1;}
 		else pitch_f += 0.05f*(Roll-pitch_f);
@@ -625,17 +746,29 @@ void cloud_Control(void)
 		{
 			/* 力度控制: 摇杆偏移线性映射为电流 */
 			hold_valid=0;
+			out_cmd=(short int)(Rc1*PITCH_FORCE_SCALE);
+			if(out_cmd>PITCH_OUT_LIMIT) out_cmd=PITCH_OUT_LIMIT;
+			if(out_cmd<-PITCH_OUT_LIMIT) out_cmd=-PITCH_OUT_LIMIT;
 			if(pitch_stalled)
 			{
-				/* 堵转后需先松杆才能再次操作 */
-				out_cmd=0;
-				pitch_sat_ms=0;
+				/* 堵转锁定后: 若摇杆方向与堵转方向相反(如顶死下限后立刻向上推),
+				 * 立即解除锁定并允许反向出力, 避免"卡在极限出不来";
+				 * 同方向继续压杆则保持0输出, 需先松杆回中。 */
+				if((out_cmd>0 && pitch_stall_dir<0) || (out_cmd<0 && pitch_stall_dir>0))
+				{
+					pitch_stalled=0;
+					pitch_stall_dir=0;
+					pitch_sat_ms=0;
+					pitch_sat_act=act_now;
+				}
+				else
+				{
+					out_cmd=0;
+					pitch_sat_ms=0;
+				}
 			}
-			else
+			if(!pitch_stalled)
 			{
-				out_cmd=(short int)(Rc1*PITCH_FORCE_SCALE);
-				if(out_cmd>PITCH_OUT_LIMIT) out_cmd=PITCH_OUT_LIMIT;
-				if(out_cmd<-PITCH_OUT_LIMIT) out_cmd=-PITCH_OUT_LIMIT;
 				/* 堵转检测: 出力期间800ms角度变化<0.15° → 认为卡到限位 */
 				if(out_cmd>PITCH_STALL_MIN || out_cmd<-PITCH_STALL_MIN)
 				{
@@ -647,7 +780,8 @@ void cloud_Control(void)
 						if(diff_act<0) diff_act=-diff_act;
 						if(diff_act<PITCH_STALL_DIFF)
 						{
-							pitch_stalled=1;   /* 到达限位: 停止出力并锁定, 松杆解锁 */
+							pitch_stalled=1;   /* 到达限位: 停止出力并锁定, 松杆/反向推杆解锁 */
+							pitch_stall_dir=(out_cmd>0)?1:-1;
 							out_cmd=0;
 						}
 						pitch_sat_act=act_now;
@@ -664,6 +798,7 @@ void cloud_Control(void)
 		{
 			/* 松杆: 解除限位锁, 以松杆时角度为目标做软保持, 避免云台自行下落 */
 			pitch_stalled=0;
+			pitch_stall_dir=0;
 			pitch_sat_ms=0;
 			if(hold_valid==0){ hold_target=act_now; hold_valid=1; }
 			diff_act=(short int)(hold_target-act_now);
@@ -697,35 +832,109 @@ void cloud_Control(void)
 	/* YAW PID (CAN1 GM6020 ID1) */
 	{
 		static u8 sync_inited=0;
+		static u8 sync_lock_prev=0;
+		static u8 sync_armed=0;
+		static short int sync_target=0;
+		static float sync_iout=0.0f;
+		static u8 prev_rotate=0xFF;
+		static u8 ret180_active=0;
+		static u8 yaw_fresh=1;	/* 切回速率环后的第一拍: 跳过微分项, 避免对初始误差求导产生冲击 */
+		static float yaw_last_err_f=0.0f;
+		static float yaw_out_f=0.0f;
+		static float yaw_rate_f=0.0f;	/* 低通后的Yaw角速度(抑制高频噪声进入D项) */
+		static u16 yaw_still_ms=0;		/* 回中静止计时: 超时后平滑卸掉残留输出消除嗡嗡声 */
+
+		/* 挡位切换: 清掉上一挡位遗留的Yaw控制状态。
+		 * 原缺陷: 第二挡位位置环每拍把 PID_CloudMotor[0].OUT 写成位置环输出(可达±8000)且不更新
+		 * Last_error; 切回第一挡位后速率环从该残留输出继续累加, 并用上次第一挡位的 Last_error
+		 * 算微分项, 切换瞬间会向Yaw电机灌入大电流冲击(云台猛甩, 进而扰动以IMU Roll为反馈的Pitch)。
+		 * 同时清掉 Return180 / sync 状态, 避免上一挡位的掉头/锁中心残留延续到新挡位。 */
+		if (prev_rotate != RotateSW)
+		{
+			prev_rotate = RotateSW;
+			sync_inited = 0;
+			sync_lock_prev = 0;
+			sync_armed = 0;
+			sync_iout = 0.0f;
+			sync_target = Sync_Center;
+			PID_CloudMotor[0].pout = 0;
+			PID_CloudMotor[0].dout = 0;
+			PID_CloudMotor[0].iout = 0;
+			PID_CloudMotor[0].OUT = 0;
+			PID_CloudMotor[0].error = 0;
+			PID_CloudMotor[0].Last_error = 0;
+			Return180_Flag = 0;
+			Return180_Stick = 0;
+			Return180_TimeOut = 0;
+			Return180_Delay = 0;
+			Rc0_Temp = Rc0;
+			ret180_active = 0;
+			yaw_fresh = 1;
+			yaw_last_err_f = 0.0f;
+			yaw_out_f = 0.0f;
+			yaw_rate_f = 0.0f;
+			yaw_still_ms = 0;
+		}
+
 		if (RotateSW == 3)
 		{
 			/* 第二挡位: 云台相对底盘角度锁定(GM6020编码器位置环) */
-			static u8 sync_lock_prev=0;
-			static short int sync_target=0;
-			static float sync_iout=0.0f;
 			short int err_y, e_y, out_y;
 			float pout_y;
 
-			/* 拨轮上推 >1200 一次: 锁定当前编码器角度为新的回正/保持中心 */
-			if (RC_CtrlData.rc_wheel > 1200)
+			/* 进入第二挡位后拨轮先回中(<=1200)才允许"上推>1200"锁定中心:
+			 * 避免带着未回中的拨轮切入第二挡位就误触发写Flash */
+			if (RC_CtrlData.rc_wheel <= 1200)
+				sync_armed = 1;
+
+			if (sync_armed)
 			{
-				if (!sync_lock_prev)
+				if (RC_CtrlData.rc_wheel > 1200)
 				{
-					Sync_Center = (short int)CloudMotorNowAngle[0];
-					/* 写Flash会阻塞CPU数百ms(中断暂停): 先把底盘电流清0, 避免冻结期间车继续转 */
-					Set_CAN1_Motor(0x200,0,0,0,0);
-					Set_CAN2_Motor(0x200,0,0,0,0);
-					delay_ms(2);
-					Sync_Center_Save(Sync_Center); /* 掉电保存新的中心角度 */
-					sync_target = Sync_Center;
-					sync_iout = 0.0f;
+					if (!sync_lock_prev)
+					{
+						short int new_center = (short int)CloudMotorNowAngle[0];
+						short int dcenter = new_center - Sync_Center;
+						if (dcenter > 4096) dcenter -= 8192;
+						else if (dcenter < -4096) dcenter += 8192;
+						if (dcenter < 0) dcenter = -dcenter;
+
+						Sync_Lock_Cnt++;
+						if (dcenter >= SYNC_CENTER_SAVE_DIFF)
+						{
+							/* 中心确实变化才写Flash(擦写会阻塞CPU数百ms);
+							 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
+							Set_CAN1_Motor(0x200,0,0,0,0);
+							Set_CAN2_Motor(0x200,0,0,0,0);
+							Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
+							Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
+							delay_ms(2);
+							Sync_Save_Cnt++;
+							/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
+							if (Sync_Center_Save(new_center) == 0)
+								Sync_Center = new_center;
+							/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
+							 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
+							Dbus_DR16_Resync();
+							/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
+							pitch_offline_reset = 1;
+						}
+						else
+						{
+							/* 中心未明显变化(误拨/抖动): 只更新内存目标, 不擦写Flash、不阻塞控制 */
+							Sync_Center = new_center;
+						}
+						sync_target = Sync_Center;
+						sync_iout = 0.0f;
+					}
+					sync_lock_prev = 1;
 				}
-				sync_lock_prev = 1;
+				else
+				{
+					sync_lock_prev = 0;
+				}
 			}
-			else
-			{
-				sync_lock_prev = 0;
-			}
+
 			if (sync_inited == 0)
 			{
 				sync_target = Sync_Center;
@@ -751,51 +960,124 @@ void cloud_Control(void)
 		}
 		else
 		{
-			sync_inited = 0;
-	/* YAW PID (CAN1 GM6020 ID1) */
-	if(Return180_Flag==1)
-	{
-		Return180_Stick++;
-		if(Return180_Stick==4)
-		{
-			PID_CloudMotor[2].error=(int)(Included_BMI088Angle(Return180_Angle));
-			PID_CloudMotor[2].pout = (PID_CloudMotor[2].Pdat * PID_CloudMotor[2].error);
-			PID_CloudMotor[2].iout += PID_CloudMotor[2].Idat * PID_CloudMotor[2].error;
-			if(PID_CloudMotor[2].iout>50)PID_CloudMotor[2].iout=50;
-			if(PID_CloudMotor[2].iout<-50)PID_CloudMotor[2].iout=-50;
-			PID_CloudMotor[2].dout = PID_CloudMotor[2].Ddat*(PID_CloudMotor[2].error-PID_CloudMotor[2].Last_error);
-			PID_CloudMotor[2].Last_error=PID_CloudMotor[2].error;
-			PID_CloudMotor[2].OUT = PID_CloudMotor[2].pout + PID_CloudMotor[2].iout/1000 +PID_CloudMotor[2].dout;
-			if(PID_CloudMotor[2].OUT<-5000)	PID_CloudMotor[2].OUT=-5000;
-			if(PID_CloudMotor[2].OUT>5000)	PID_CloudMotor[2].OUT=5000;
-			Rc0_Temp=(-PID_CloudMotor[2].OUT/10);
-			Return180_Stick=0;
-			if(Rc0_Temp==0)
+			/* 第一/三挡位: Yaw 陀螺速率环 */
+			if(Return180_Flag==1)
 			{
-				Return180_TimeOut++;
-				if(Return180_TimeOut==3)
+				/* 新一次掉头: 清掉上一次掉头的PID残留与计时, 避免首拍微分冲击/超时计数不连续 */
+				if (!ret180_active)
 				{
-					Return180_TimeOut=0;
-					Return180_Flag=0;
+					PID_CloudMotor[2].pout = 0;
+					PID_CloudMotor[2].dout = 0;
+					PID_CloudMotor[2].iout = 0;
+					PID_CloudMotor[2].OUT = 0;
+					PID_CloudMotor[2].error = 0;
+					PID_CloudMotor[2].Last_error = 0;
+					Return180_Stick = 0;
+					Return180_TimeOut = 0;
+				}
+				ret180_active = 1;
+
+				Return180_Stick++;
+				if(Return180_Stick==4)
+				{
+					PID_CloudMotor[2].error=(int)(Included_BMI088Angle(Return180_Angle));
+					PID_CloudMotor[2].pout = (PID_CloudMotor[2].Pdat * PID_CloudMotor[2].error);
+					PID_CloudMotor[2].iout += PID_CloudMotor[2].Idat * PID_CloudMotor[2].error;
+					if(PID_CloudMotor[2].iout>50)PID_CloudMotor[2].iout=50;
+					if(PID_CloudMotor[2].iout<-50)PID_CloudMotor[2].iout=-50;
+					PID_CloudMotor[2].dout = PID_CloudMotor[2].Ddat*(PID_CloudMotor[2].error-PID_CloudMotor[2].Last_error);
+					PID_CloudMotor[2].Last_error=PID_CloudMotor[2].error;
+					PID_CloudMotor[2].OUT = PID_CloudMotor[2].pout + PID_CloudMotor[2].iout/1000 +PID_CloudMotor[2].dout;
+					if(PID_CloudMotor[2].OUT<-5000)	PID_CloudMotor[2].OUT=-5000;
+					if(PID_CloudMotor[2].OUT>5000)	PID_CloudMotor[2].OUT=5000;
+					Rc0_Temp=(-PID_CloudMotor[2].OUT/10);
+					Return180_Stick=0;
+					if(Rc0_Temp==0)
+					{
+						Return180_TimeOut++;
+						if(Return180_TimeOut==3)
+						{
+							Return180_TimeOut=0;
+							Return180_Flag=0;
+						}
+					}
+					else
+					{
+						Return180_TimeOut=0;	/* 必须连续3次到位才算完成 */
+					}
 				}
 			}
-		}
-	}
-	else
-	{
-		Rc0_Temp=Rc0;
-	}
-	PID_CloudMotor[0].error=Rc0_Temp-(int)(BMI088_gyro[2]*10.0f);
-	PID_CloudMotor[0].pout = PID_CloudMotor[0].Pdat * PID_CloudMotor[0].error;
-	PID_CloudMotor[0].iout += PID_CloudMotor[0].Idat * PID_CloudMotor[0].error;
-	if(PID_CloudMotor[0].iout>10000)PID_CloudMotor[0].iout=10000;
-	if(PID_CloudMotor[0].iout<-10000)PID_CloudMotor[0].iout=-10000;
-	PID_CloudMotor[0].dout = PID_CloudMotor[0].Ddat*(PID_CloudMotor[0].error-PID_CloudMotor[0].Last_error);
-	PID_CloudMotor[0].Last_error=PID_CloudMotor[0].error;
-	PID_CloudMotor[0].OUT += PID_CloudMotor[0].pout + PID_CloudMotor[0].iout/1000 +PID_CloudMotor[0].dout;
-	if(PID_CloudMotor[0].OUT<-20000)PID_CloudMotor[0].OUT=-20000;
-	if(PID_CloudMotor[0].OUT>20000)PID_CloudMotor[0].OUT=20000;
-	Set_CAN1_CloudMotor(0x1FF,PID_CloudMotor[0].OUT,0,PID_ShootMotor[0].OUT,0);
+			else
+			{
+				ret180_active = 0;
+				Rc0_Temp=Rc0;
+			}
+			{
+				/* 陀螺速率误差用浮点计算(去掉原(int)(gyro*10)截断台阶);
+				 * 第一挡位云台异响/抖动的原因: 原始陀螺高频噪声经 D=800 项放大、积分持续爬升,
+				 * 摇杆回中静止时残留的大输出会一直顶在Yaw电机上(嗡嗡响/发热)。
+				 * 处理: 陀螺低通 + 回中误差小死区 + 静止一段时间后平滑卸掉残留输出。 */
+				float rate_err_f, pout_f, dout_f;
+
+				if(yaw_fresh)
+				{
+					yaw_rate_f = BMI088_gyro[2];
+					yaw_still_ms = 0;
+				}
+				else
+				{
+					yaw_rate_f += 0.25f * (BMI088_gyro[2] - yaw_rate_f);
+				}
+				rate_err_f = (float)Rc0_Temp - yaw_rate_f*10.0f;
+				if(Rc0_Temp == 0 && rate_err_f > -0.4f && rate_err_f < 0.4f)
+					rate_err_f = 0.0f;	/* 回中死区(约0.04rad/s): 抑制零漂/噪声导致积分爬行 */
+
+				if(yaw_fresh)
+				{
+					/* 第一拍无扰启动: 以当前误差为上次误差并清零输出, 不产生冲击 */
+					yaw_last_err_f = rate_err_f;
+					pout_f = 0.0f;
+					dout_f = 0.0f;
+					yaw_out_f = 0.0f;
+					yaw_fresh = 0;
+				}
+				else
+				{
+					pout_f = (float)PID_CloudMotor[0].Pdat * rate_err_f;
+					dout_f = (float)PID_CloudMotor[0].Ddat * (rate_err_f - yaw_last_err_f);
+				}
+				yaw_last_err_f = rate_err_f;
+				PID_CloudMotor[0].error = (int)rate_err_f;
+				PID_CloudMotor[0].pout = (int)pout_f;
+				PID_CloudMotor[0].iout += (int)((float)PID_CloudMotor[0].Idat * rate_err_f);
+				if(PID_CloudMotor[0].iout>10000)PID_CloudMotor[0].iout=10000;
+				if(PID_CloudMotor[0].iout<-10000)PID_CloudMotor[0].iout=-10000;
+				PID_CloudMotor[0].dout = (int)dout_f;
+				PID_CloudMotor[0].Last_error = (int)yaw_last_err_f;
+				yaw_out_f += pout_f + (float)PID_CloudMotor[0].iout/1000.0f + dout_f;
+
+				/* 回中且静止超过150ms: 平滑卸掉残留输出, 消除Yaw电机堵转/积分残留的嗡嗡声
+				 * (偏航轴竖直, 不靠输出抵抗重力, 卸力不会掉头) */
+				if(Rc0_Temp == 0 && rate_err_f == 0.0f &&
+				   yaw_rate_f > -0.03f && yaw_rate_f < 0.03f)
+				{
+					if(yaw_still_ms < 60000) yaw_still_ms++;
+				}
+				else
+				{
+					yaw_still_ms = 0;
+				}
+				if(yaw_still_ms > 150)
+				{
+					yaw_out_f *= 0.97f;
+					if(yaw_out_f > -2.0f && yaw_out_f < 2.0f) yaw_out_f = 0.0f;
+				}
+
+				if(yaw_out_f>20000.0f) yaw_out_f=20000.0f;
+				if(yaw_out_f<-20000.0f) yaw_out_f=-20000.0f;
+				PID_CloudMotor[0].OUT = (int)yaw_out_f;
+			}
+			Set_CAN1_CloudMotor(0x1FF,PID_CloudMotor[0].OUT,0,PID_ShootMotor[0].OUT,0);
 		}
 	}
 }

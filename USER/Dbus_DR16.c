@@ -25,17 +25,25 @@
 #include "DJI_CAN_Motor.h"
 #include "BMI088.h"
 
+#define DBUS_RING_SIZE  64
 u8 Dbus_buf[2][DBUS_DATA_LEN];
+u8 Dbus_ring[DBUS_RING_SIZE] __attribute__((aligned(4)));  /* 循环DMA接收环形缓冲 */
+static u16 dbus_ring_last = 0;   /* 上次IDLE处理的环形缓冲写位置 */
+static u8  dbus_skip = 1;        /* 丢弃接下来N个IDLE段以重新锚定帧边界 */
 u16 RC_OffLine = 0;
 RC_Ctl_t RC_CtrlData;
+u16 Dbus_BadFrameCnt = 0;
+u16 Dbus_ResyncCnt = 0;
+u16 Dbus_GoodFrameCnt = 0;
+u8  Dbus_LastBad[18];
 
 /**
  * @brief DR16遥控器初始化函数
- * @note  配置DMA双缓冲模式和UART4(100K波特率)
+ * @note  UART4 + 循环DMA + IDLE检测接收
  */
 void Dbus_DR16_Init(void)
 {
-    Dbus_DMA_Config(DBUS_DMA_STREAM, 4, (u32)&UART4->DR, (u32)Dbus_buf[0], (u32)Dbus_buf[1], DBUS_DATA_LEN);
+    Dbus_DMA_Config(DBUS_DMA_STREAM, 4, (u32)&UART4->DR, (u32)Dbus_ring, (u32)Dbus_buf[1], DBUS_RING_SIZE);
     uart4_init(42, 100000);
 }
 
@@ -88,17 +96,33 @@ void RC_Control_only_Transform(void)
     else
         DialSW_Active = 0;
 
-    /* 摩擦轮关闭时拨轮下拨→180度掉头 */
-    if (FrictionSW != 2 && RotateSW != 3 && Return180_Delay == 0)
+    /* 摩擦轮关闭且在第一挡位时, 拨轮下拨→180度掉头。
+     * 原缺陷: 只判电平不判下降沿。第二挡位下拨轮<400 本来是"底盘封锁"用途
+     * (见 Sync_Control/Car_Control), 若拨轮仍在下拨位置就切回第一挡位, 第一帧就会误触发掉头,
+     * 且拨轮一直压在下拨位时每 Return180_Delay 到期就重复触发。
+     * 修正: 进入可掉头挡位后, 拨轮必须先回中(>=400)完成"布防", 之后一次下拨(下降沿)才触发;
+     * 触发后解除布防, 必须回中才能再次触发; 第二挡位/射击挡位(摩擦轮开)始终解除布防。 */
     {
-        if (RC_CtrlData.rc_wheel < 400 && RC_CtrlData.rc_wheel != 0)
+        static u8 wheel_armed = 0;
+        u8 wheel_low = (RC_CtrlData.rc_wheel < 400 && RC_CtrlData.rc_wheel != 0) ? 1 : 0;
+        if (FrictionSW == 2 || RotateSW == 3)
         {
-            Return180_Delay = 500;
-            Return180_Flag = 1;
-            if (Yaw > 0.0f)
-                Return180_Angle = Yaw - 179.5f;
-            else
-                Return180_Angle = Yaw + 179.5f;
+            wheel_armed = 0;
+        }
+        else
+        {
+            if (!wheel_low)
+                wheel_armed = 1;
+            else if (wheel_armed && Return180_Delay == 0 && Return180_Flag == 0)
+            {
+                wheel_armed = 0;
+                Return180_Delay = 500;
+                Return180_Flag = 1;
+                if (Yaw > 0.0f)
+                    Return180_Angle = Yaw - 179.5f;
+                else
+                    Return180_Angle = Yaw + 179.5f;
+            }
         }
     }
 }
@@ -150,46 +174,109 @@ void uart4_init(u32 pclk2, u32 bound)
 
 /**
  * @brief UART4中断服务函数
- * @note  处理IDLE中断，DMA双缓冲自动切换，正确选择刚完成的缓冲区
+ * @note  循环DMA + IDLE帧检测:
  *
- *        关键: CT位指示DMA当前目标(正在写/将写哪个缓冲区)
- *        - CT=0: DMA正在写buffer0 → 刚完成的是buffer1 → 处理buf[1]
- *        - CT=1: DMA正在写buffer1 → 刚完成的是buffer0 → 处理buf[0]
+ *        DMA常开循环写入Dbus_ring(64字节), 每次IDLE表示一个物理帧burst结束。
+ *        用NDTR换算出本burst写入的字节数delta:
+ *          - delta==18: 取环形缓冲中最后18字节解析为一帧;
+ *          - delta!=18: 说明被长阻塞打断/丢字节, 丢弃并让下一个burst重新锚定。
  *
- *        NDTR==18 验证DMA刚完成自动切换(新目标尚未写入任何数据)，
- *        确保刚完成的缓冲区包含完整的18字节帧。
- *
- *        不手动复位DMA流，依赖硬件双缓冲自动切换机制，
- *        避免手动复位期间丢失下一帧起始字节。
+ *        相比"每帧停/启DMA"方式, 本方案不依赖DMA启停相位: Flash擦写等长时间
+ *        CPU停顿期间DMA仍由硬件持续接收, 恢复后最多丢1~2帧即可自动对齐,
+ *        不会再出现一帧错位数据被当成摇杆/挡位导致电机暴走, 也不会永久失步。
  */
 void UART4_IRQHandler(void)
 {
-	u16 remain;
+	u16 ndtr, pos, delta, start;
+	u8 i;
+	u8 frame[DBUS_DATA_LEN];
 
 	if (UART4->SR & (1 << 4))
 	{
 		(void)UART4->SR;
-		(void)UART4->DR;
+		(void)UART4->DR;                          /* 清IDLE/ORE等标志 */
 
-		DBUS_DMA_STREAM->CR &= ~(1 << 0);          /* 关闭DMA */
-		while (DBUS_DMA_STREAM->CR & 1);           /* 等待DMA真正关闭 */
-		remain = (u16)(DBUS_DMA_STREAM->NDTR & 0xFFFF);
-		if (remain == 0)                            /* 收满18字节才算一帧有效数据 */
+		ndtr = (u16)(DBUS_DMA_STREAM->NDTR & 0xFFFF);
+		pos = (u16)((DBUS_RING_SIZE - ndtr) & (DBUS_RING_SIZE - 1));
+
+		if (pos >= dbus_ring_last)
+			delta = (u16)(pos - dbus_ring_last);
+		else
+			delta = (u16)(pos + DBUS_RING_SIZE - dbus_ring_last);
+		dbus_ring_last = pos;
+
+		if (dbus_skip > 0)
 		{
-			RC_OffLine = 100;
-			RemoteDataProcess(Dbus_buf[0]);
+			dbus_skip--;
+			return;
 		}
-		DMA1->LIFCR = (0x3D << 16);                /* 清DMA1 Stream2所有标志 */
-		DBUS_DMA_STREAM->NDTR = DBUS_DATA_LEN;
-		DBUS_DMA_STREAM->CR |= 1 << 0;             /* 重新使能DMA, 等待下一帧 */
+		if (delta == DBUS_DATA_LEN)
+		{
+			start = (u16)((pos + DBUS_RING_SIZE - DBUS_DATA_LEN) & (DBUS_RING_SIZE - 1));
+			for (i = 0; i < DBUS_DATA_LEN; i++)
+				frame[i] = Dbus_ring[(start + i) & (DBUS_RING_SIZE - 1)];
+			if (RemoteDataProcess(frame))
+				RC_OffLine = 100;
+		}
+		else
+		{
+			/* burst不是完整18字节帧: 丢弃, 下一个IDLE重新锚定 */
+			dbus_skip = 1;
+			Dbus_BadFrameCnt++;
+		}
 	}
 }
 
-void RemoteDataProcess(u8 *pData)
+/**
+ * @brief 长阻塞(如Flash擦写)后重新对齐DBUS接收
+ * @note  循环DMA一直运行, 阻塞期间数据仍由硬件写入Dbus_ring并循环覆盖;
+ *        这里只需丢弃接下来的IDLE段重新锚定帧边界, 之后第一帧完整18字节即恢复。
+ */
+void Dbus_DR16_Resync(void)
+{
+	dbus_skip = 2;
+	Dbus_ResyncCnt++;
+}
+
+/**
+ * @brief DBUS帧合法性检查(用于过滤错位/损坏帧)
+ * @note  DR16原始通道/拨轮为11位, 实际有效范围约364~1684(中位1024);
+ *        开关只应取1/2/3。错位拼接的帧大概率超出这些范围。
+ */
+static u8 Dbus_Frame_Valid(const u8 *pData)
+{
+    u16 raw0, raw1, raw2, raw3, wraw;
+    u8 sw;
+
+    raw0 = (u16)(((u16)pData[0] | ((u16)pData[1] << 8)) & 0x07FF);
+    raw1 = (u16)((((u16)pData[1] >> 3) | ((u16)pData[2] << 5)) & 0x07FF);
+    raw2 = (u16)((((u16)pData[2] >> 6) | ((u16)pData[3] << 2) | ((u16)pData[4] << 10)) & 0x07FF);
+    raw3 = (u16)((((u16)pData[4] >> 1) | ((u16)pData[5] << 7)) & 0x07FF);
+    sw   = (u8)((pData[5] >> 4) & 0x0F);
+    wraw = (u16)(((u16)pData[16] | ((u16)pData[17] << 8)) & 0x07FF);
+
+    if (raw0 < 250 || raw0 > 1800) return 0;
+    if (raw1 < 250 || raw1 > 1800) return 0;
+    if (raw2 < 250 || raw2 > 1800) return 0;
+    if (raw3 < 250 || raw3 > 1800) return 0;
+    if (((sw >> 2) & 0x03) == 0 || (sw & 0x03) == 0) return 0;   /* 开关值不应为0 */
+    if (wraw != 0 && (wraw < 250 || wraw > 1800)) return 0;
+    return 1;
+}
+
+u8 RemoteDataProcess(u8 *pData)
 {
     if (pData == NULL)
     {
-        return;
+        return 0;
+    }
+    if (!Dbus_Frame_Valid(pData))
+    {
+        u8 i;
+        for (i = 0; i < 18; i++)
+            Dbus_LastBad[i] = pData[i];
+        Dbus_BadFrameCnt++;
+        return 0;
     }
 
     RC_CtrlData.rc_ch0 = 1024 - (((short int)pData[0] | ((short int)pData[1] << 8)) & 0x07FF);
@@ -209,9 +296,11 @@ void RemoteDataProcess(u8 *pData)
 
     RC_CtrlData.key_v = ((short int)pData[14]);
 
-    RC_CtrlData.rc_wheel = ((short int)pData[16]) | ((short int)pData[17] << 8);
+    RC_CtrlData.rc_wheel = (u16)(((u16)pData[16] | ((u16)pData[17] << 8)) & 0x07FF);
 
     Control_Transform();
+    Dbus_GoodFrameCnt++;
+    return 1;
 }
 
 /**
@@ -222,7 +311,7 @@ void RemoteDataProcess(u8 *pData)
  * @param mar0 存储器0地址
  * @param mar1 存储器1地址
  * @param ndtr 数据传输长度
- * @note  配置DMA双缓冲模式，从外设到存储器，8位数据宽度，启用FIFO
+ * @note  配置DMA为循环模式: 从外设到存储器，8位数据宽度，直接模式(不用FIFO)
  */
 void Dbus_DMA_Config(DMA_Stream_TypeDef *DMA_Streamx, u8 chx, u32 par, u32 mar0, u32 mar1, u16 ndtr)
 {
@@ -258,13 +347,13 @@ void Dbus_DMA_Config(DMA_Stream_TypeDef *DMA_Streamx, u8 chx, u32 par, u32 mar0,
     DMA_Streamx->FCR = 0;
 
     DMA_Streamx->CR |= 0 << 6;      /* 外设到存储器 */
-    DMA_Streamx->CR |= 0 << 8;      /* 普通模式: 配合IDLE每帧重装(非循环/非双缓冲) */
+    DMA_Streamx->CR |= 1 << 8;      /* 循环模式: DMA常开, 不依赖启停相位 */
     DMA_Streamx->CR |= 0 << 9;      /* 外设地址不递增 */
     DMA_Streamx->CR |= 1 << 10;     /* 存储器地址递增 */
     DMA_Streamx->CR |= 0 << 11;     /* 外设8位 */
     DMA_Streamx->CR |= 0 << 13;     /* 存储器8位 */
     DMA_Streamx->CR |= 3 << 16;     /* 最高优先级 */
     DMA_Streamx->CR |= (u32)chx << 25;
-    DMA_Streamx->FCR |= 1 << 2;     /* FIFO直接模式 */
+    /* FCR=0: 直接模式, 每字节立即写入内存, NDTR位置实时准确 */
     DMA_Streamx->CR |= 1 << 0;      /* 使能DMA */
 }

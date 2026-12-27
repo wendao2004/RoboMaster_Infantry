@@ -88,6 +88,8 @@ void cloud_Control(void);
 float Get_MxMi(float num,float max,float min);
 void PID_Init(void);
 extern short int Sync_Center;
+extern u16 Sync_Lock_Cnt;
+extern u16 Sync_Save_Cnt;
 extern float Pitch_Zero;
 #endif
 

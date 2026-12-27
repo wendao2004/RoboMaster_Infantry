@@ -171,7 +171,7 @@ void CAN1_RX0_IRQHandler(void)
 //			CloudMotorNowAngle[0]=tempx;//????????
 //			CAN_CloudMotor_OffLine[0]=100;//????100ms??????????????0??????????????		
 //			break;
-		/* PITCH GM6020?????CAN2??0x208??CAN1??? */
+		/* DM2325/DM3520 拨盘反馈(CAN1): 拨盘CAN线已从CAN2改接到CAN1 */
 		case 0x20:
 			DM2325_DataProcess(rxbuf);
 			break;
@@ -262,9 +262,6 @@ void CAN2_RX0_IRQHandler(void)
 				tempx=rxbuf[2];tempx<<=8;tempx|=rxbuf[3];
 				FricMotorNowSpeed[1]=tempx;
 				CAN_FricMotor_OffLine[1]=100;
-				break;
-			case 0x20: /* DM2325/DM3520 拨盘反馈 (与Pitch同一路CAN2) */
-				DM2325_DataProcess(rxbuf);
 				break;
 			case 0x206://GM6020 ID2 PITCH轴俯仰电机(CAN2)
 			tempx=rxbuf[4];tempx<<=8;tempx|=rxbuf[5];
