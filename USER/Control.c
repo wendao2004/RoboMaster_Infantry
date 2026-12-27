@@ -63,6 +63,9 @@ u8 Tim3_Flag=0;
 #define PITCH_STALL_DIFF   15
 #define PITCH_STALL_MIN    300
 short int Sync_Center = CAR_HEAH_ANGLE;	/* 第二挡位云台相对底盘锁定中心(0-8191), 拨轮上推>1200锁定当前角度 */
+#define SYNC_CENTER_SAVE_DIFF  16	/* 锁定中心与已存中心差>=16 ticks(约0.7°)才写Flash, 避免每次上推都阻塞擦写 */
+u16 Sync_Lock_Cnt = 0;	/* 第二挡位拨轮锁中心触发次数 */
+u16 Sync_Save_Cnt = 0;	/* 实际擦写Flash保存中心次数 */
 
 /* 第二挡位锁定中心掉电保存: 存放在扇区3(0x0800C000, 16KB, 固件未占用) */
 #define SYNC_CENTER_FLASH_ADDR  0x0800C000UL
@@ -823,19 +826,38 @@ void cloud_Control(void)
 					if (!sync_lock_prev)
 					{
 						short int new_center = (short int)CloudMotorNowAngle[0];
-						/* 写Flash会阻塞CPU数百ms(中断暂停): 先把底盘/云台电流清0, 避免冻结期间继续动作 */
-						Set_CAN1_Motor(0x200,0,0,0,0);
-						Set_CAN2_Motor(0x200,0,0,0,0);
-						Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
-						Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
-						delay_ms(2);
-						/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
-						if (Sync_Center_Save(new_center) == 0)
+						short int dcenter = new_center - Sync_Center;
+						if (dcenter > 4096) dcenter -= 8192;
+						else if (dcenter < -4096) dcenter += 8192;
+						if (dcenter < 0) dcenter = -dcenter;
+
+						Sync_Lock_Cnt++;
+						if (dcenter >= SYNC_CENTER_SAVE_DIFF)
+						{
+							/* 中心确实变化才写Flash(擦写会阻塞CPU数百ms);
+							 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
+							Set_CAN1_Motor(0x200,0,0,0,0);
+							Set_CAN2_Motor(0x200,0,0,0,0);
+							Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
+							Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
+							delay_ms(2);
+							Sync_Save_Cnt++;
+							/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
+							if (Sync_Center_Save(new_center) == 0)
+								Sync_Center = new_center;
+							/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
+							 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
+							Dbus_DR16_Resync();
+							/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
+							pitch_offline_reset = 1;
+						}
+						else
+						{
+							/* 中心未明显变化(误拨/抖动): 只更新内存目标, 不擦写Flash、不阻塞控制 */
 							Sync_Center = new_center;
+						}
 						sync_target = Sync_Center;
 						sync_iout = 0.0f;
-						/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
-						pitch_offline_reset = 1;
 					}
 					sync_lock_prev = 1;
 				}

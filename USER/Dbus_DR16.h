@@ -58,7 +58,13 @@ void Dbus_DR16_Init(void);
 void usart3_init(u32 pclk2, u32 bound);
 void uart4_init(u32 pclk2, u32 bound);
 void Dbus_DMA_Config(DMA_Stream_TypeDef *DMA_Streamx, u8 chx, u32 par, u32 mar0, u32 mar1, u16 ndtr);
-void RemoteDataProcess(u8 *pData);
+u8 RemoteDataProcess(u8 *pData);
+void Dbus_DR16_Resync(void);
+
+extern u16 Dbus_BadFrameCnt;	/* 被判为错位/非法而丢弃的DBUS帧计数 */
+extern u16 Dbus_ResyncCnt;		/* 长阻塞后重新对齐DBUS接收的次数 */
+extern u16 Dbus_GoodFrameCnt;	/* 通过检查的合法帧计数 */
+extern u8  Dbus_LastBad[18];	/* 最近一帧被丢弃的原始数据(调试用) */
 
 void Control_Transform(void);
 

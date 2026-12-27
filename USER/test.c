@@ -81,6 +81,8 @@ int main(void)
 					"[Dial] st:%d ol:%d v:%.1f set:%.1f out:%.2f scan:%d\r\n"
 					"[PITCH] out:%d set:%d act:%d\r\n"
 					"[YAW] out:%d ctr:%d\r\n"
+					"[EVT] lock:%d save:%d badrc:%d resync:%d\r\n"
+					"[DBUS] good:%d bad:%d raw:%02X%02X%02X%02X%02X%02X%02X%02X..%02X%02X\r\n"
 					"[CH] set:%d/%d/%d/%d now:%d/%d/%d/%d out:%d/%d/%d/%d\r\n"
 					"[CAN2] cnt:%d TEC:%d",
 						(int)RC_OffLine,
@@ -117,7 +119,15 @@ int main(void)
 						(int)(-(Roll-Pitch_Zero)*100.0f),
 						(int)PID_CloudMotor[0].OUT,
 						(int)Sync_Center,
-						
+						(int)Sync_Lock_Cnt,
+						(int)Sync_Save_Cnt,
+						(int)Dbus_BadFrameCnt,
+						(int)Dbus_ResyncCnt,
+						(int)Dbus_GoodFrameCnt, (int)Dbus_BadFrameCnt,
+						(int)Dbus_LastBad[0], (int)Dbus_LastBad[1], (int)Dbus_LastBad[2], (int)Dbus_LastBad[3],
+						(int)Dbus_LastBad[4], (int)Dbus_LastBad[5], (int)Dbus_LastBad[6], (int)Dbus_LastBad[7],
+						(int)Dbus_LastBad[16], (int)Dbus_LastBad[17],
+
 						(int)CarMotorSetSpeed[0], (int)CarMotorSetSpeed[1], (int)CarMotorSetSpeed[2], (int)CarMotorSetSpeed[3],
 						(int)CarMotorNowSpeed[0], (int)CarMotorNowSpeed[1], (int)CarMotorNowSpeed[2], (int)CarMotorNowSpeed[3],
 						(int)PID_CarMotor[0].OUT, (int)PID_CarMotor[1].OUT, (int)PID_CarMotor[2].OUT, (int)PID_CarMotor[3].OUT,
