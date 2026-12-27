@@ -40,8 +40,8 @@ static float dm_uint_to_float(int x_int, float x_min, float x_max, int bits)
 void DM_CAN1_Send(u16 can_id, u8 *data)
 {
 	/* 非阻塞: 写邮箱即返, 不等待发送完成 */
-	/* DM拨盘与Pitch同在CAN2(PB5/PB6): 只走CAN2, 避免污染CAN1 */
-	CAN2_Tx_Msg(can_id, 0, 0, 8, data);
+	/* 拨盘DM2325已单独接到CAN1(PD0/PD1), 与底盘/Yaw同总线; 反馈0x20在CAN1_RX0解析 */
+	CAN1_Tx_Msg(can_id, 0, 0, 8, data);
 }
 
 /***************************************************************************************************
@@ -128,7 +128,7 @@ void DM2325_DataProcess(u8 *data)
 	DM2325_Dial.OffLine    = 100;
 }
 
-/* ===== 拨盘未知CAN ID扫描(CAN2, 0x00~0x3F) =====
+/* ===== 拨盘未知CAN ID扫描(CAN1, 0x00~0x3F) =====
  * 拨盘离线时每100ms向一个候选ID发使能帧+零力矩MIT帧, 当前候选在日志[Dial] scan:打印 */
 u16 DM_Scan_Cur = 0xFFFF;
 void DM_Probe_Step(void)
@@ -144,7 +144,7 @@ void DM_Probe_Step(void)
 		if(DM_Scan_Cur==0xFFFF) DM_Scan_Cur=0;
 		else { DM_Scan_Cur++; if(DM_Scan_Cur>0x3F) DM_Scan_Cur=0; }
 		id=DM_Scan_Cur;
-		CAN2_Tx_Msg(id,0,0,8,en);
-		CAN2_Tx_Msg(id,0,0,8,zero);
+		CAN1_Tx_Msg(id,0,0,8,en);
+		CAN1_Tx_Msg(id,0,0,8,zero);
 	}
 }

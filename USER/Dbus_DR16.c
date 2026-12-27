@@ -88,17 +88,33 @@ void RC_Control_only_Transform(void)
     else
         DialSW_Active = 0;
 
-    /* 摩擦轮关闭时拨轮下拨→180度掉头 */
-    if (FrictionSW != 2 && RotateSW != 3 && Return180_Delay == 0)
+    /* 摩擦轮关闭且在第一挡位时, 拨轮下拨→180度掉头。
+     * 原缺陷: 只判电平不判下降沿。第二挡位下拨轮<400 本来是"底盘封锁"用途
+     * (见 Sync_Control/Car_Control), 若拨轮仍在下拨位置就切回第一挡位, 第一帧就会误触发掉头,
+     * 且拨轮一直压在下拨位时每 Return180_Delay 到期就重复触发。
+     * 修正: 进入可掉头挡位后, 拨轮必须先回中(>=400)完成"布防", 之后一次下拨(下降沿)才触发;
+     * 触发后解除布防, 必须回中才能再次触发; 第二挡位/射击挡位(摩擦轮开)始终解除布防。 */
     {
-        if (RC_CtrlData.rc_wheel < 400 && RC_CtrlData.rc_wheel != 0)
+        static u8 wheel_armed = 0;
+        u8 wheel_low = (RC_CtrlData.rc_wheel < 400 && RC_CtrlData.rc_wheel != 0) ? 1 : 0;
+        if (FrictionSW == 2 || RotateSW == 3)
         {
-            Return180_Delay = 500;
-            Return180_Flag = 1;
-            if (Yaw > 0.0f)
-                Return180_Angle = Yaw - 179.5f;
-            else
-                Return180_Angle = Yaw + 179.5f;
+            wheel_armed = 0;
+        }
+        else
+        {
+            if (!wheel_low)
+                wheel_armed = 1;
+            else if (wheel_armed && Return180_Delay == 0 && Return180_Flag == 0)
+            {
+                wheel_armed = 0;
+                Return180_Delay = 500;
+                Return180_Flag = 1;
+                if (Yaw > 0.0f)
+                    Return180_Angle = Yaw - 179.5f;
+                else
+                    Return180_Angle = Yaw + 179.5f;
+            }
         }
     }
 }
