@@ -51,9 +51,12 @@ void DM_CAN1_Send(u16 can_id, u8 *data);
 void DM2325_Init(void);
 void DM2325_Enable(void);
 void DM2325_Disable(void);
+void DM2325_ClearError(void);
 void DM2325_SetTorque(float torque);
 void DM2325_DataProcess(u8 *data);
 
+extern u16 DM_TxOkCnt;		/* 拨盘CAN帧成功进邮箱计数 */
+extern u16 DM_TxErrCnt;		/* 拨盘CAN帧无空闲邮箱(丢弃)计数 */
 extern u16 DM_Scan_Cur;
 void DM_Probe_Step(void);
 

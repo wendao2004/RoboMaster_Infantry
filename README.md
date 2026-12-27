@@ -222,19 +222,24 @@ STM32_Programmer_CLI.exe -c port=SWD freq=1000 -w OBJ/TEST.hex -v -rst
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `MOVE_SPEED_SCALE` | 3 | 左摇杆前后速度比例 |
-| `SYNC_TURN_SCALE` | 40 | 第二挡位右摇杆左右转向比例 |
-| `SYNC_TURN_MAX` | 1500 | 第二挡位转向限幅（rpm） |
-| `PITCH_OUT_LIMIT` | 2700 | Pitch 力度控制最大电流 |
-| `PITCH_FORCE_SCALE` | 100 | `Rc1` 到电流的比例 |
+| `MOVE_SPEED_SCALE` | 5 | 底盘油门系数（原 3）：摇杆满行程目标轮速 = 660×5 = 3300 rpm，大于 M3508 物理极速，前段即给足扭矩，实际极速由电机/功率限制决定 |
+| `CAR_SPEED_FULL_RPM` | 3300 | = `CAR_STICK_FULL × MOVE_SPEED_SCALE`，线性油门满行程目标 rpm |
+| `CAR_STICK_FULL` | 660 | 摇杆满行程原始值（ch2/ch3/rc_ch0） |
+| `CAR_SPEED_CMD_LIMIT` | 16384 | 轮速目标限幅 |
+| `SYNC_TURN_DIR` | -1 | 第二挡位右摇杆转向方向（转向用 `rc_ch0` 原始通道走同一线性油门映射） |
+| `PITCH_OUT_LIMIT` | 6000 | Pitch 力度控制最大输出（GM6020 电压指令，≈5.8V；原 2700，曾试 8000 太猛压死下限） |
+| `PITCH_FORCE_SCALE` | 220 | `Rc1` 到输出的比例（原 100，曾试 300） |
 | `PITCH_HOLD_KP` | 2 | 松杆保持比例 |
+| `PITCH_HOLD_LIMIT` | 2800 | 松杆保持最大输出 |
+| `PITCH_OUT_RAMP` | 150 | Pitch 输出斜坡（每 ms） |
 | `PITCH_STALL_MS` | 800 | 堵转检测时间 |
 | `PITCH_STALL_DIFF` | 15 | 堵转角度变化阈值（0.01°） |
+| `PITCH_STALL_MIN` | 660 | 堵转检测最小输出（≈3×FORCE_SCALE；堵转锁在摇杆反向或回中时立即解除） |
 | `FricSpeedLevel_Tab` | 5000/6000/7000 | 摩擦轮三档速度 |
 | `ShootSpeedLevel_Tab` | -200 | 供弹速度 |
 | `DialSpeedLevel_Tab` | 50/80/100 | 拨盘三档速度（rad/s） |
 | `DM_SEND_DIV` | 5 | 拨盘控制/反馈帧发送间隔（ms，CAN1 降载） |
-| `Car_PowLevel_Tab` | 13650/17065/20480 | 底盘功率限制三档 |
+| `Car_PowLevel_Tab` | 13650/17065/20480 | 底盘限流三档（四轮电流指令绝对值之和的限幅；**不是**按裁判系统功率闭环，调大需自行确认不超当赛季底盘功率上限） |
 
 ---
 

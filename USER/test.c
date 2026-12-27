@@ -78,7 +78,7 @@ int main(void)
 					"[RC] ch0:%d ch1:%d ch2:%d ch3:%d s1:%d s2:%d FricSW:%d ShootSW:%d wheel:%d\r\n"
 					"[Fric] set1:%d now1:%d set2:%d now2:%d\r\n"
 					"[Shoot] set:%d now:%d pid:%d cur:%d jam:%d\r\n"
-					"[Dial] st:%d ol:%d v:%.1f set:%.1f out:%.2f scan:%d\r\n"
+					"[Dial] st:%d ol:%d v:%.1f set:%.1f out:%.2f scan:%d tx:%d/%d\r\n"
 					"[PITCH] out:%d set:%d act:%d\r\n"
 					"[YAW] out:%d ctr:%d\r\n"
 					"[EVT] lock:%d save:%d badrc:%d resync:%d\r\n"
@@ -114,6 +114,7 @@ int main(void)
 					(int)jam_state,
 					(int)DM2325_Dial.Status, (int)DM2325_Dial.OffLine,
 					DM2325_Dial.Speed, Dial_SetSpeed, Dial_PID_output, (int)DM_Scan_Cur,
+					(int)DM_TxOkCnt, (int)DM_TxErrCnt,
 					(int)PID_CloudMotor[1].OUT,
 						(int)cloud_Pitch_Set,
 						(int)(-(Roll-Pitch_Zero)*100.0f),
