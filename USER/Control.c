@@ -52,32 +52,35 @@ u8 Tim3_Flag=0;
 #define YAW_ANGLE_MAX		8191
 #define FOLLOW_SPEED_MAX	3000
 
-/* Pitch 右摇杆线性力度控制 + 堵转保护
+/* Pitch 右摇杆线性力度控制 + 堵转保护(恢复 6d0de8f 稳定可瞄准版本)
  * GM6020 0x1FF 帧为电压指令(-25000~+25000 ≈ -24V~+24V):
- * 原 100×Rc1 限幅 2700(≈2.6V) 太弱顶不到限位; 300/8000 又太猛会把云台压死在
- * 下限(反向推杆时程锁不解开导致上不来)。现取中间值 220×Rc1 限幅 6000(≈5.8V)，
- * 松杆保持/斜坡/堵转阈值按比例配套；堵转锁改为支持"摇杆反向立即解锁"。 */
+ * 220×Rc1 限幅 6000(≈5.8V)，松杆软保持松杆瞬间角度，堵转锁支持反向推杆立即解锁。 */
 #define PITCH_OUT_LIMIT    6000
 #define PITCH_FORCE_SCALE  220
-/* 松杆自动回水平(IMU): 目标 act_now=0(上电标定水平零点 Pitch_Zero),
- * 无论静止还是行驶中都把云台拉回水平, 并加俯仰角速度阻尼防晃动 */
-#define PITCH_HOLD_KP      4
-#define PITCH_HOLD_LIMIT   4000
+#define PITCH_HOLD_KP      2
+#define PITCH_HOLD_LIMIT   2800
 #define PITCH_HOLD_DEAD    10
-#define PITCH_HOLD_KD      150.0f	/* 阻尼: counts / (rad/s), 用 BMI088_gyro[1] 俯仰角速度 */
 #define PITCH_OUT_RAMP     150
 #define PITCH_STALL_MS     800
 #define PITCH_STALL_DIFF   15
 #define PITCH_STALL_MIN    660
-short int Sync_Center = CAR_HEAH_ANGLE;	/* 第二挡位云台相对底盘锁定中心(0-8191), 拨轮上推>1200锁定当前角度 */
-#define SYNC_CENTER_SAVE_DIFF  16	/* 锁定中心与已存中心差>=16 ticks(约0.7°)才写Flash, 避免每次上推都阻塞擦写 */
-u16 Sync_Lock_Cnt = 0;	/* 第二挡位拨轮锁中心触发次数 */
-u16 Sync_Save_Cnt = 0;	/* 实际擦写Flash保存中心次数 */
+short int Sync_Center = CAR_HEAH_ANGLE;	/* 第二挡位云台相对底盘锁定中心(0-8191), 第一挡位拨轮上推>1200→切二挡锁定 */
+float Pitch_Zero = 0.0f;	/* Pitch 水平/默认零点(°), 同一次校准动作同时标定, 也存Flash */
+#define SYNC_CENTER_SAVE_DIFF  16	/* 锁定中心变化>=16 ticks(约0.7°)才写Flash */
+#define PITCH_ZERO_SAVE_DIFF   0.2f	/* Pitch零点变化>=0.2°也触发写Flash */
+u16 Sync_Lock_Cnt = 0;	/* 校准锁定触发次数 */
+u16 Sync_Save_Cnt = 0;	/* 实际擦写Flash保存次数 */
 
-/* 第二挡位锁定中心掉电保存: 存放在扇区3(0x0800C000, 16KB, 固件未占用) */
+/* 云台两项校准参数的掉电保存: 存放在扇区3(0x0800C000, 16KB, 固件未占用)
+ *   word0 @0x0800C000: magic 0x5A5A | Sync_Center(0..8191)
+ *   word1 @0x0800C004: magic 0x5A5B | Pitch_Zero(0.01° 有符号) */
 #define SYNC_CENTER_FLASH_ADDR  0x0800C000UL
 #define SYNC_CENTER_MAGIC       0x5A5A0000UL
+#define PITCH_ZERO_FLASH_ADDR   0x0800C004UL
+#define PITCH_ZERO_MAGIC        0x5A5B0000UL
 extern u8 STMFLASH_EraseSector(u32 sector);
+
+static u8 pitch_zero_saved_valid = 0;	/* Flash里存有有效的Pitch_Zero(上电不再用采样值覆盖) */
 
 static void Sync_Center_Load(void)
 {
@@ -86,15 +89,34 @@ static void Sync_Center_Load(void)
         Sync_Center = (short int)(w & 0xFFFF);
 }
 
+static void Pitch_Zero_Load(void)
+{
+    u32 w = STMFLASH_ReadWord(PITCH_ZERO_FLASH_ADDR);
+    if ((w & 0xFFFF0000UL) == PITCH_ZERO_MAGIC)
+    {
+        short int v = (short int)(w & 0xFFFF);
+        if (v > -9000 && v < 9000)	/* ±90°内才有效 */
+        {
+            Pitch_Zero = (float)v / 100.0f;
+            pitch_zero_saved_valid = 1;
+        }
+    }
+}
+
+/* 一次擦写同时保存 Sync_Center 与 Pitch_Zero(当前全局值), 返回0成功 */
 static u8 Sync_Center_Save(short int val)
 {
     u32 w = SYNC_CENTER_MAGIC | ((u32)val & 0xFFFF);
+    short int pz = (short int)(Pitch_Zero * 100.0f);
+    u32 w2 = PITCH_ZERO_MAGIC | ((u32)pz & 0xFFFF);
     u8 res;
     STMFLASH_Unlock();
     FLASH->ACR &= ~(1u<<10);
     res = STMFLASH_EraseSector(3);
     if (res == 0)
         res = STMFLASH_WriteWord(SYNC_CENTER_FLASH_ADDR, w);
+    if (res == 0)
+        res = STMFLASH_WriteWord(PITCH_ZERO_FLASH_ADDR, w2);
     FLASH->ACR |= (1u<<10);
     STMFLASH_Lock();
     return res;
@@ -661,10 +683,11 @@ short int Rc0_Temp=0;
 unsigned char Return180_Stick=0;
 unsigned char Return180_TimeOut=0;
 
-/* 上电水平零点标定(固定开发板: 以上电静止时的Roll均值作为水平) */
-float Pitch_Zero = 0.0f;
+/* 上电标定(固定开发板): Roll均值(无保存零点时)作为水平零点, 同时采样陀螺均值作为零偏 */
+float Gyro_Bias[3] = {0.0f, 0.0f, 0.0f};	/* 上电静止2.0~2.5s测得的陀螺零偏(rad/s), Mahony里扣除 */
 static u32 pitch_cal_ms = 0;
 static float pitch_cal_sum = 0.0f;
+static float gyro_bias_sum[3] = {0.0f, 0.0f, 0.0f};
 static u16 pitch_cal_n = 0;
 static u8 pitch_cal_done = 0;
 
@@ -674,6 +697,8 @@ void cloud_Control(void)
 	static float pitch_f=0.0f;
 	static u8 pitch_f_init=0;
 	static short int pitch_last_out=0;
+	static short int hold_target=0;
+	static u8 hold_valid=0;
 	static u16 pitch_sat_ms=0;
 	static short int pitch_sat_act=0;
 	static u8 pitch_stalled=0;
@@ -696,11 +721,22 @@ void cloud_Control(void)
 		if(pitch_cal_ms>=2000 && pitch_cal_ms<=2500)
 		{
 			pitch_cal_sum+=Roll;
+			gyro_bias_sum[0]+=BMI088_gyro[0];
+			gyro_bias_sum[1]+=BMI088_gyro[1];
+			gyro_bias_sum[2]+=BMI088_gyro[2];
 			pitch_cal_n++;
 		}
 		if(pitch_cal_ms>2500)
 		{
-			if(pitch_cal_n>0) Pitch_Zero=pitch_cal_sum/(float)pitch_cal_n;
+			if(pitch_cal_n>0)
+			{
+				float inv = 1.0f/(float)pitch_cal_n;
+				if(!pitch_zero_saved_valid)
+					Pitch_Zero = pitch_cal_sum*inv;	/* 有Flash保存的校准零点时优先用保存值 */
+				Gyro_Bias[0]=gyro_bias_sum[0]*inv;
+				Gyro_Bias[1]=gyro_bias_sum[1]*inv;
+				Gyro_Bias[2]=gyro_bias_sum[2]*inv;
+			}
 			pitch_cal_done=1;
 			cloud_Pitch_Set=0;
 		}
@@ -739,6 +775,7 @@ void cloud_Control(void)
 			pitch_f=Roll;
 			pitch_f_init=1;
 			pitch_last_out=0;
+			hold_valid=0;
 			pitch_sat_ms=0;
 			pitch_sat_act=0;
 			pitch_stalled=0;
@@ -746,8 +783,10 @@ void cloud_Control(void)
 		}
 		if(pitch_mode_reset)
 		{
-			/* 挡位切换: 清堵转计时; 堵转锁只在摇杆回中时解除, 仍压杆时保留限位保护 */
+			/* 挡位切换: 丢弃上一挡位的软保持目标(改为在新挡位重新捕获);
+			 * 堵转锁只在摇杆回中时解除, 仍压杆时保留限位保护 */
 			pitch_mode_reset=0;
+			hold_valid=0;
 			pitch_sat_ms=0;
 			pitch_sat_act=0;
 			if(Rc1>=-1 && Rc1<=1)
@@ -764,6 +803,7 @@ void cloud_Control(void)
 		if(Rc1>1 || Rc1<-1)
 		{
 			/* 力度控制: 摇杆偏移线性映射为电流 */
+			hold_valid=0;
 			out_cmd=(short int)(Rc1*PITCH_FORCE_SCALE);
 			if(out_cmd>PITCH_OUT_LIMIT) out_cmd=PITCH_OUT_LIMIT;
 			if(out_cmd<-PITCH_OUT_LIMIT) out_cmd=-PITCH_OUT_LIMIT;
@@ -814,21 +854,19 @@ void cloud_Control(void)
 		}
 		else
 		{
-			/* 松杆(未操作云台): 利用IMU自动保持水平 —— 目标为 act_now=0
-			 * (即 Roll = 上电标定的 Pitch_Zero 水平零点), 无论静止还是在移动中都持续回平:
-			 *   P: -(act_now)*KP 拉回水平;  D: +PITCH_HOLD_KD*BMI088_gyro[1] 角速度阻尼抑制摆动。
-			 * 原实现是松杆瞬间锁住当时角度做软保持, 移动时被惯性/震动带偏后拉不回来, 出现仰头。 */
-			float hold_cmd;
+			/* 松杆: 解除限位锁, 以松杆时角度为目标做软保持, 避免云台自行下落 */
 			pitch_stalled=0;
 			pitch_stall_dir=0;
 			pitch_sat_ms=0;
-			hold_cmd = -(float)act_now * (float)PITCH_HOLD_KP + PITCH_HOLD_KD * BMI088_gyro[1];
-			if(act_now > -PITCH_HOLD_DEAD && act_now < PITCH_HOLD_DEAD)
-				hold_cmd = PITCH_HOLD_KD * BMI088_gyro[1];	/* 水平死区内只保留阻尼 */
-			if(hold_cmd > (float)PITCH_HOLD_LIMIT) hold_cmd = (float)PITCH_HOLD_LIMIT;
-			if(hold_cmd < -(float)PITCH_HOLD_LIMIT) hold_cmd = -(float)PITCH_HOLD_LIMIT;
-			if(hold_cmd > -0.5f && hold_cmd < 0.5f) hold_cmd = 0.0f;
-			out_cmd=(short int)hold_cmd;
+			if(hold_valid==0){ hold_target=act_now; hold_valid=1; }
+			diff_act=(short int)(hold_target-act_now);
+			if(diff_act>PITCH_HOLD_DEAD || diff_act<-PITCH_HOLD_DEAD)
+			{
+				out_cmd=(short int)(diff_act*PITCH_HOLD_KP);
+				if(out_cmd>PITCH_HOLD_LIMIT) out_cmd=PITCH_HOLD_LIMIT;
+				if(out_cmd<-PITCH_HOLD_LIMIT) out_cmd=-PITCH_HOLD_LIMIT;
+			}
+			else out_cmd=0;
 		}
 
 		/* 输出斜坡限幅 */
@@ -914,29 +952,41 @@ void cloud_Control(void)
 					if (dcenter < 0) dcenter = -dcenter;
 
 					Sync_Lock_Cnt++;
-					if (dcenter >= SYNC_CENTER_SAVE_DIFF)
+					/* 同时校准 Pitch 水平/默认零点: 以当前云台俯仰角(滤波后的Roll)作为默认位置 */
 					{
-						/* 中心确实变化才写Flash(擦写会阻塞CPU数百ms);
-						 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
-						Set_CAN1_Motor(0x200,0,0,0,0);
-						Set_CAN2_Motor(0x200,0,0,0,0);
-						Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
-						Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
-						delay_ms(2);
-						Sync_Save_Cnt++;
-						/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
-						if (Sync_Center_Save(new_center) == 0)
+						float new_pitch_zero = pitch_f;
+						float dpitch = new_pitch_zero - Pitch_Zero;
+						if (dpitch < 0) dpitch = -dpitch;
+						Pitch_Zero = new_pitch_zero;
+						hold_valid = 0;		/* 新默认位置生效 */
+
+						if (dcenter >= SYNC_CENTER_SAVE_DIFF || dpitch >= PITCH_ZERO_SAVE_DIFF)
+						{
+							/* 两项参数有变化才写Flash(擦写会阻塞CPU数百ms);
+							 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
+							Set_CAN1_Motor(0x200,0,0,0,0);
+							Set_CAN2_Motor(0x200,0,0,0,0);
+							Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
+							Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
+							delay_ms(2);
+							Sync_Save_Cnt++;
+							/* 掉电保存 Sync_Center + Pitch_Zero; 失败则保留旧 Sync_Center */
+							if (Sync_Center_Save(new_center) == 0)
+							{
+								Sync_Center = new_center;
+								pitch_zero_saved_valid = 1;
+							}
+							/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
+							 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
+							Dbus_DR16_Resync();
+							/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
+							pitch_offline_reset = 1;
+						}
+						else
+						{
+							/* 两项都没明显变化: 只更新内存目标, 不擦写Flash、不阻塞控制 */
 							Sync_Center = new_center;
-						/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
-						 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
-						Dbus_DR16_Resync();
-						/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
-						pitch_offline_reset = 1;
-					}
-					else
-					{
-						/* 中心未明显变化: 只更新内存目标, 不擦写Flash、不阻塞控制 */
-						Sync_Center = new_center;
+						}
 					}
 					sync_target = Sync_Center;
 					sync_iout = 0.0f;
@@ -1110,7 +1160,8 @@ void cloud_Control(void)
 
 void PID_Init(void)
 {
-	Sync_Center_Load(); /* 读取上次锁定的云台中心角度 */
+	Sync_Center_Load(); /* 读取上次校准保存的云台中心角度 */
+	Pitch_Zero_Load();  /* 读取上次校准保存的Pitch水平/默认零点 */
 	/* Chassis motor PID (M3508, speed loop) */
 	PID_CarMotor[0].Pdat=4;	PID_CarMotor[0].Idat=0.0f;	PID_CarMotor[0].Ddat=36;
 	PID_CarMotor[1].Pdat=4;	PID_CarMotor[1].Idat=0.0f;	PID_CarMotor[1].Ddat=36;

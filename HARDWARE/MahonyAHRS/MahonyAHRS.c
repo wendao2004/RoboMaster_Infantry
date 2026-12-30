@@ -13,14 +13,21 @@ volatile float twoKi = twoKiDef;											// 2 * integral gain (Ki)
 volatile float integralFBx = 0.0f,  integralFBy = 0.0f, integralFBz = 0.0f;	// integral error terms scaled by Ki
 float invSqrt(float x);
 
+extern float Gyro_Bias[3];  /* boot-calibrated gyro bias (rad/s), see Control.c */
 void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, float ay, float az) {
+	gx -= Gyro_Bias[0];
+	gy -= Gyro_Bias[1];
+	gz -= Gyro_Bias[2];
 	float recipNorm;
 	float halfvx, halfvy, halfvz;
 	float halfex, halfey, halfez;
 	float qa, qb, qc;
 	float accWeight = 1.0f;
+	float kpg = 1.0f;
 	float a2;
 	static unsigned short hi_res_cnt = 0;
+	static unsigned int boot_cnt = 0;
+	boot_cnt++;
 
 	// Compute feedback only if accelerometer measurement valid (avoids NaN in accelerometer normalisation)
     // 只在加速度计数据有效时才进行运算
@@ -51,11 +58,11 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 		 * so a large residual between measured gravity and estimated gravity means a linear
 		 * acceleration (chassis speeding up/braking/turning) rather than a real tilt. Fade the
 		 * accel correction out to avoid biasing the pitch estimate (which made the pitch hold
-		 * loop lift the gimbal while driving). e2: (2deg->full, 6deg->0 residual, half-vector scale). */
+		 * loop lift the gimbal while driving). e2: (1.2deg->full, 4deg->0 residual, half-vector scale). */
 		a2 = halfex * halfex + halfey * halfey + halfez * halfez;
 		{
 			float gm = (gx > 0.0f ? gx : -gx) + (gy > 0.0f ? gy : -gy) + (gz > 0.0f ? gz : -gz);
-			if (a2 > 0.002704f)
+			if (a2 > 0.001218f)
 			{
 				accWeight = 0.0f;
 				/* long still period with big residual = real attitude offset (boot tilt/gyro drift), not linear accel:
@@ -64,10 +71,10 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 				else hi_res_cnt = 0;
 				if (hi_res_cnt > 2000) accWeight = 1.0f;
 			}
-			else if (a2 > 0.000306f)
+			else if (a2 > 0.000110f)
 			{
 				hi_res_cnt = 0;
-				accWeight = (0.002704f - a2) * (1.0f / (0.002704f - 0.000306f));
+				accWeight = (0.001218f - a2) * (1.0f / (0.001218f - 0.000110f));
 			}
 			else
 			{
@@ -75,6 +82,11 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 				accWeight = 1.0f;
 			}
 		}
+
+		/* boot phase (first 3s, stationary calibration): bypass linear-accel gating and converge fast,
+		 * otherwise Pitch_Zero is sampled while Roll is still converging from identity and ends up biased */
+		if (boot_cnt < 3000) accWeight = 1.0f;
+		kpg = twoKp * ((boot_cnt < 1500) ? 6.0f : 1.0f);
 
 		// Compute and apply integral feedback if enabled
         // 在PI补偿器中积分项使能情况下计算并应用积分项
@@ -101,9 +113,9 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 
 		// Apply proportional feedback
         // 应用误差补偿中的比例项
-		gx += accWeight * twoKp * halfex;
-		gy += accWeight * twoKp * halfey;
-		gz += accWeight * twoKp * halfez;
+		gx += accWeight * kpg * halfex;
+		gy += accWeight * kpg * halfey;
+		gz += accWeight * kpg * halfez;
 	}
 	
 	// Integrate rate of change of quaternion
