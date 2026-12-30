@@ -59,9 +59,12 @@ u8 Tim3_Flag=0;
  * 松杆保持/斜坡/堵转阈值按比例配套；堵转锁改为支持"摇杆反向立即解锁"。 */
 #define PITCH_OUT_LIMIT    6000
 #define PITCH_FORCE_SCALE  220
-#define PITCH_HOLD_KP      2
-#define PITCH_HOLD_LIMIT   2800
+/* 松杆自动回水平(IMU): 目标 act_now=0(上电标定水平零点 Pitch_Zero),
+ * 无论静止还是行驶中都把云台拉回水平, 并加俯仰角速度阻尼防晃动 */
+#define PITCH_HOLD_KP      4
+#define PITCH_HOLD_LIMIT   4000
 #define PITCH_HOLD_DEAD    10
+#define PITCH_HOLD_KD      150.0f	/* 阻尼: counts / (rad/s), 用 BMI088_gyro[1] 俯仰角速度 */
 #define PITCH_OUT_RAMP     150
 #define PITCH_STALL_MS     800
 #define PITCH_STALL_DIFF   15
@@ -671,8 +674,6 @@ void cloud_Control(void)
 	static float pitch_f=0.0f;
 	static u8 pitch_f_init=0;
 	static short int pitch_last_out=0;
-	static short int hold_target=0;
-	static u8 hold_valid=0;
 	static u16 pitch_sat_ms=0;
 	static short int pitch_sat_act=0;
 	static u8 pitch_stalled=0;
@@ -738,7 +739,6 @@ void cloud_Control(void)
 			pitch_f=Roll;
 			pitch_f_init=1;
 			pitch_last_out=0;
-			hold_valid=0;
 			pitch_sat_ms=0;
 			pitch_sat_act=0;
 			pitch_stalled=0;
@@ -746,10 +746,8 @@ void cloud_Control(void)
 		}
 		if(pitch_mode_reset)
 		{
-			/* 挡位切换: 丢弃上一挡位的软保持目标(改为在新挡位重新捕获);
-			 * 堵转锁只在摇杆回中时解除, 仍压杆时保留限位保护 */
+			/* 挡位切换: 清堵转计时; 堵转锁只在摇杆回中时解除, 仍压杆时保留限位保护 */
 			pitch_mode_reset=0;
-			hold_valid=0;
 			pitch_sat_ms=0;
 			pitch_sat_act=0;
 			if(Rc1>=-1 && Rc1<=1)
@@ -766,7 +764,6 @@ void cloud_Control(void)
 		if(Rc1>1 || Rc1<-1)
 		{
 			/* 力度控制: 摇杆偏移线性映射为电流 */
-			hold_valid=0;
 			out_cmd=(short int)(Rc1*PITCH_FORCE_SCALE);
 			if(out_cmd>PITCH_OUT_LIMIT) out_cmd=PITCH_OUT_LIMIT;
 			if(out_cmd<-PITCH_OUT_LIMIT) out_cmd=-PITCH_OUT_LIMIT;
@@ -817,19 +814,21 @@ void cloud_Control(void)
 		}
 		else
 		{
-			/* 松杆: 解除限位锁, 以松杆时角度为目标做软保持, 避免云台自行下落 */
+			/* 松杆(未操作云台): 利用IMU自动保持水平 —— 目标为 act_now=0
+			 * (即 Roll = 上电标定的 Pitch_Zero 水平零点), 无论静止还是在移动中都持续回平:
+			 *   P: -(act_now)*KP 拉回水平;  D: +PITCH_HOLD_KD*BMI088_gyro[1] 角速度阻尼抑制摆动。
+			 * 原实现是松杆瞬间锁住当时角度做软保持, 移动时被惯性/震动带偏后拉不回来, 出现仰头。 */
+			float hold_cmd;
 			pitch_stalled=0;
 			pitch_stall_dir=0;
 			pitch_sat_ms=0;
-			if(hold_valid==0){ hold_target=act_now; hold_valid=1; }
-			diff_act=(short int)(hold_target-act_now);
-			if(diff_act>PITCH_HOLD_DEAD || diff_act<-PITCH_HOLD_DEAD)
-			{
-				out_cmd=(short int)(diff_act*PITCH_HOLD_KP);
-				if(out_cmd>PITCH_HOLD_LIMIT) out_cmd=PITCH_HOLD_LIMIT;
-				if(out_cmd<-PITCH_HOLD_LIMIT) out_cmd=-PITCH_HOLD_LIMIT;
-			}
-			else out_cmd=0;
+			hold_cmd = -(float)act_now * (float)PITCH_HOLD_KP + PITCH_HOLD_KD * BMI088_gyro[1];
+			if(act_now > -PITCH_HOLD_DEAD && act_now < PITCH_HOLD_DEAD)
+				hold_cmd = PITCH_HOLD_KD * BMI088_gyro[1];	/* 水平死区内只保留阻尼 */
+			if(hold_cmd > (float)PITCH_HOLD_LIMIT) hold_cmd = (float)PITCH_HOLD_LIMIT;
+			if(hold_cmd < -(float)PITCH_HOLD_LIMIT) hold_cmd = -(float)PITCH_HOLD_LIMIT;
+			if(hold_cmd > -0.5f && hold_cmd < 0.5f) hold_cmd = 0.0f;
+			out_cmd=(short int)hold_cmd;
 		}
 
 		/* 输出斜坡限幅 */

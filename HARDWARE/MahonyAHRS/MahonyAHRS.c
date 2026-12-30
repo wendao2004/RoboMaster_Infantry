@@ -20,6 +20,7 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 	float qa, qb, qc;
 	float accWeight = 1.0f;
 	float a2;
+	static unsigned short hi_res_cnt = 0;
 
 	// Compute feedback only if accelerometer measurement valid (avoids NaN in accelerometer normalisation)
     // 只在加速度计数据有效时才进行运算
@@ -52,9 +53,28 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 		 * accel correction out to avoid biasing the pitch estimate (which made the pitch hold
 		 * loop lift the gimbal while driving). e2: (2deg->full, 6deg->0 residual, half-vector scale). */
 		a2 = halfex * halfex + halfey * halfey + halfez * halfez;
-		if (a2 > 0.002704f) accWeight = 0.0f;
-		else if (a2 > 0.000306f) accWeight = (0.002704f - a2) * (1.0f / (0.002704f - 0.000306f));
-		else accWeight = 1.0f;
+		{
+			float gm = (gx > 0.0f ? gx : -gx) + (gy > 0.0f ? gy : -gy) + (gz > 0.0f ? gz : -gz);
+			if (a2 > 0.002704f)
+			{
+				accWeight = 0.0f;
+				/* long still period with big residual = real attitude offset (boot tilt/gyro drift), not linear accel:
+				 * re-enable accel fusion after 2s so attitude converges back instead of staying stuck */
+				if (gm < 0.35f) { if (hi_res_cnt < 10000) hi_res_cnt++; }
+				else hi_res_cnt = 0;
+				if (hi_res_cnt > 2000) accWeight = 1.0f;
+			}
+			else if (a2 > 0.000306f)
+			{
+				hi_res_cnt = 0;
+				accWeight = (0.002704f - a2) * (1.0f / (0.002704f - 0.000306f));
+			}
+			else
+			{
+				hi_res_cnt = 0;
+				accWeight = 1.0f;
+			}
+		}
 
 		// Compute and apply integral feedback if enabled
         // 在PI补偿器中积分项使能情况下计算并应用积分项
