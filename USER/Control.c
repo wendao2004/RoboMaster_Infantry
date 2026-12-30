@@ -475,16 +475,37 @@ int CHPow_Temp[4]={0,0,0,0};
  */
 /* ===== 第二挡位: 右摇杆左右(ch0) -> 底盘转向 =====
  * 注意: Rc0 = rc_ch0/24 已经除过24, 不能直接喂给满行程±660的线性油门映射(会小24倍导致拐不动弯);
- * 这里直接用原始通道值 RC_CtrlData.rc_ch0(±660) 走与第一挡位旋转相同的油门映射。 */
+ * 这里直接用原始通道值 RC_CtrlData.rc_ch0(±660)。
+ * 转向单独用 SYNC_TURN_FULL_RPM: 之前用 MOVE_SPEED_SCALE(5) 时满杆差速目标高达3300rpm,
+ * 底盘甩得太猛, 云台锁定环跟不上会"摆头"; 回到约原始手感(原 Rc0*40≈1100rpm)并略加大。 */
 #define SYNC_TURN_DIR    -1     /* 方向反了就改成 +1 */
+#define SYNC_TURN_FULL_RPM  1500	/* 右摇杆满行程差速目标(rpm) */
+
+/* 第二挡位云台↔底盘锁定位置环(PD+I):
+ * 之前只有 P+I 没有阻尼, 调硬后是欠阻尼系统, 底盘急转急停时云台会来回摆头/晃动;
+ * 现加入 GM6020 相对角速度反馈做阻尼(KD_RPM, 每个rpm反馈扣除的输出), 并解决大误差时
+ * (short)溢出问题(改 float 限幅后再转 short)。参数可按手感调:
+ *   KP 60~100 越大越硬; KD_RPM 30~80 越大越不摆但太大发木; KI 0.03~0.08 消静差。 */
+#define SYNC_POS_KP         60.0f
+#define SYNC_POS_KI         0.05f
+#define SYNC_POS_ILIMIT     6000.0f
+#define SYNC_POS_OUT_LIMIT  16000
+#define SYNC_POS_DEAD       2
+#define SYNC_POS_KD_RPM     50.0f	/* 速度反馈阻尼(输出/ rpm) */
 
 short int Sync_Control(void)
 {
 	short int out;
+	long v;
 	/* 第二挡位拨轮处于极端位置(校准/掉头操作)时, 禁止底盘转向输出 */
 	if(RC_CtrlData.rc_wheel>1200 || (RC_CtrlData.rc_wheel<400 && RC_CtrlData.rc_wheel!=0))
 		return 0;
-	out = Car_Throttle_Map(RC_CtrlData.rc_ch0);
+	v = (long)RC_CtrlData.rc_ch0 * SYNC_TURN_FULL_RPM;
+	if (v >= 0)
+		v = (v + CAR_STICK_FULL / 2) / CAR_STICK_FULL;
+	else
+		v = (v - CAR_STICK_FULL / 2) / CAR_STICK_FULL;
+	out = (short int)v;
 	out = (short int)(out * SYNC_TURN_DIR);
 	return out;
 }
@@ -833,7 +854,7 @@ void cloud_Control(void)
 	{
 		static u8 sync_inited=0;
 		static u8 sync_lock_prev=0;
-		static u8 sync_armed=0;
+		static u8 sync_lock_req=0;	/* 第一挡位拨轮上推>1200时置位: 切到第二挡位后立即锁定当前角度 */
 		static short int sync_target=0;
 		static float sync_iout=0.0f;
 		static u8 prev_rotate=0xFF;
@@ -854,7 +875,6 @@ void cloud_Control(void)
 			prev_rotate = RotateSW;
 			sync_inited = 0;
 			sync_lock_prev = 0;
-			sync_armed = 0;
 			sync_iout = 0.0f;
 			sync_target = Sync_Center;
 			PID_CloudMotor[0].pout = 0;
@@ -882,16 +902,13 @@ void cloud_Control(void)
 			short int err_y, e_y, out_y;
 			float pout_y;
 
-			/* 进入第二挡位后拨轮先回中(<=1200)才允许"上推>1200"锁定中心:
-			 * 避免带着未回中的拨轮切入第二挡位就误触发写Flash */
-			if (RC_CtrlData.rc_wheel <= 1200)
-				sync_armed = 1;
-
-			if (sync_armed)
+			/* 拨轮上推 >1200 (或第一挡位里先上推过拨轮, 见 sync_lock_req) 锁定当前编码器角度为中心。
+			 * 支持校准流程: 第一挡位用摇杆调好云台角度 → 拨轮上推(>1200) → 切到第二挡位 → 自动锁定并保存。 */
+			if (RC_CtrlData.rc_wheel > 1200 || sync_lock_req)
 			{
-				if (RC_CtrlData.rc_wheel > 1200)
+				if (!sync_lock_prev && (RC_CtrlData.rc_wheel > 1200 || sync_lock_req))
 				{
-					if (!sync_lock_prev)
+					sync_lock_req = 0;
 					{
 						short int new_center = (short int)CloudMotorNowAngle[0];
 						short int dcenter = new_center - Sync_Center;
@@ -927,12 +944,14 @@ void cloud_Control(void)
 						sync_target = Sync_Center;
 						sync_iout = 0.0f;
 					}
-					sync_lock_prev = 1;
 				}
-				else
-				{
-					sync_lock_prev = 0;
-				}
+				sync_lock_prev = 1;
+			}
+			else
+			{
+				if (sync_lock_prev && RC_CtrlData.rc_wheel <= 1200)
+					sync_lock_req = 0;	/* 拨轮回中后清掉待锁请求(避免旧请求残留) */
+				sync_lock_prev = 0;
 			}
 
 			if (sync_inited == 0)
@@ -946,20 +965,38 @@ void cloud_Control(void)
 			if (err_y > 4096) err_y -= 8192;
 			else if (err_y < -4096) err_y += 8192;
 			e_y = -err_y;
-			if (e_y > -3 && e_y < 3) e_y = 0;
-			pout_y = 30.0f * (float)e_y;
-			sync_iout += 0.05f * (float)e_y;
-			if (sync_iout > 4000.0f) sync_iout = 4000.0f;
-			if (sync_iout < -4000.0f) sync_iout = -4000.0f;
-			out_y = (short int)(pout_y + sync_iout);
-			if (out_y > 8000) out_y = 8000;
-			if (out_y < -8000) out_y = -8000;
+			if (e_y > -SYNC_POS_DEAD && e_y < SYNC_POS_DEAD) e_y = 0;
+			pout_y = SYNC_POS_KP * (float)e_y;
+			sync_iout += SYNC_POS_KI * (float)e_y;
+			if (sync_iout > SYNC_POS_ILIMIT) sync_iout = SYNC_POS_ILIMIT;
+			if (sync_iout < -SYNC_POS_ILIMIT) sync_iout = -SYNC_POS_ILIMIT;
+			{
+				/* P + I - 速度反馈阻尼(相对角速度来自GM6020 0x205反馈, rpm);
+				 * 先float限幅再转short, 避免大误差(>~547ticks)时(short)溢出翻转 */
+				float out_f = pout_y + sync_iout
+				              - SYNC_POS_KD_RPM * (float)CloudMotorNowSpeed[0];
+				if (out_f > (float)SYNC_POS_OUT_LIMIT) out_f = (float)SYNC_POS_OUT_LIMIT;
+				if (out_f < -(float)SYNC_POS_OUT_LIMIT) out_f = -(float)SYNC_POS_OUT_LIMIT;
+				out_y = (short int)out_f;
+			}
 			PID_CloudMotor[0].error = e_y;
 			PID_CloudMotor[0].OUT = out_y;
 			Set_CAN1_CloudMotor(0x1FF, PID_CloudMotor[0].OUT, 0, PID_ShootMotor[0].OUT, 0);
 		}
 		else
 		{
+			/* 第二挡位校准流程: 第一挡位先用摇杆调好云台角度, 拨轮上推>1200 记为
+			 * "请求锁定", 切到第二挡位后自动把当前编码器角度锁为新的 Sync_Center 并保存。
+			 * 第三挡位(射击)拨轮上推是发射, 不作为锁定请求。 */
+			if (FrictionSW == 1)
+			{
+				if (RC_CtrlData.rc_wheel > 1200)
+					sync_lock_req = 1;
+			}
+			else
+			{
+				sync_lock_req = 0;
+			}
 			/* 第一/三挡位: Yaw 陀螺速率环 */
 			if(Return180_Flag==1)
 			{

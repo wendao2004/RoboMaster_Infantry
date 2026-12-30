@@ -80,7 +80,7 @@ int main(void)
 					"[Shoot] set:%d now:%d pid:%d cur:%d jam:%d\r\n"
 					"[Dial] st:%d ol:%d v:%.1f set:%.1f out:%.2f scan:%d tx:%d/%d\r\n"
 					"[PITCH] out:%d set:%d act:%d\r\n"
-					"[YAW] out:%d ctr:%d\r\n"
+					"[YAW] out:%d ctr:%d ang:%d spd:%d\r\n"
 					"[EVT] lock:%d save:%d badrc:%d resync:%d\r\n"
 					"[DBUS] good:%d bad:%d raw:%02X%02X%02X%02X%02X%02X%02X%02X..%02X%02X\r\n"
 					"[CH] set:%d/%d/%d/%d now:%d/%d/%d/%d out:%d/%d/%d/%d\r\n"
@@ -120,6 +120,8 @@ int main(void)
 						(int)(-(Roll-Pitch_Zero)*100.0f),
 						(int)PID_CloudMotor[0].OUT,
 						(int)Sync_Center,
+						(int)CloudMotorNowAngle[0],
+						(int)CloudMotorNowSpeed[0],
 						(int)Sync_Lock_Cnt,
 						(int)Sync_Save_Cnt,
 						(int)Dbus_BadFrameCnt,
