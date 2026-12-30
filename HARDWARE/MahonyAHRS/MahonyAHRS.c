@@ -18,6 +18,8 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 	float halfvx, halfvy, halfvz;
 	float halfex, halfey, halfez;
 	float qa, qb, qc;
+	float accWeight = 1.0f;
+	float a2;
 
 	// Compute feedback only if accelerometer measurement valid (avoids NaN in accelerometer normalisation)
     // 只在加速度计数据有效时才进行运算
@@ -44,14 +46,24 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 		halfey = (az * halfvx - ax * halfvz);
 		halfez = (ax * halfvy - ay * halfvx);
 
+		/* Adaptive accelerometer trust: the quaternion attitude is already tracked by the gyro,
+		 * so a large residual between measured gravity and estimated gravity means a linear
+		 * acceleration (chassis speeding up/braking/turning) rather than a real tilt. Fade the
+		 * accel correction out to avoid biasing the pitch estimate (which made the pitch hold
+		 * loop lift the gimbal while driving). e2: (2deg->full, 6deg->0 residual, half-vector scale). */
+		a2 = halfex * halfex + halfey * halfey + halfez * halfez;
+		if (a2 > 0.002704f) accWeight = 0.0f;
+		else if (a2 > 0.000306f) accWeight = (0.002704f - a2) * (1.0f / (0.002704f - 0.000306f));
+		else accWeight = 1.0f;
+
 		// Compute and apply integral feedback if enabled
         // 在PI补偿器中积分项使能情况下计算并应用积分项
 		if(twoKi > 0.0f) {
             // integral error scaled by Ki
             // 积分过程
-			integralFBx += twoKi * halfex * (1.0f / sampleFreq);	
-			integralFBy += twoKi * halfey * (1.0f / sampleFreq);
-			integralFBz += twoKi * halfez * (1.0f / sampleFreq);
+			integralFBx += accWeight * twoKi * halfex * (1.0f / sampleFreq);	
+			integralFBy += accWeight * twoKi * halfey * (1.0f / sampleFreq);
+			integralFBz += accWeight * twoKi * halfez * (1.0f / sampleFreq);
             
             // apply integral feedback
             // 应用误差补偿中的积分项
@@ -69,9 +81,9 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax, flo
 
 		// Apply proportional feedback
         // 应用误差补偿中的比例项
-		gx += twoKp * halfex;
-		gy += twoKp * halfey;
-		gz += twoKp * halfez;
+		gx += accWeight * twoKp * halfex;
+		gy += accWeight * twoKp * halfey;
+		gz += accWeight * twoKp * halfez;
 	}
 	
 	// Integrate rate of change of quaternion

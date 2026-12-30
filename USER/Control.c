@@ -853,7 +853,6 @@ void cloud_Control(void)
 	/* YAW PID (CAN1 GM6020 ID1) */
 	{
 		static u8 sync_inited=0;
-		static u8 sync_lock_prev=0;
 		static u8 sync_lock_req=0;	/* 第一挡位拨轮上推>1200时置位: 切到第二挡位后立即锁定当前角度 */
 		static short int sync_target=0;
 		static float sync_iout=0.0f;
@@ -874,7 +873,6 @@ void cloud_Control(void)
 		{
 			prev_rotate = RotateSW;
 			sync_inited = 0;
-			sync_lock_prev = 0;
 			sync_iout = 0.0f;
 			sync_target = Sync_Center;
 			PID_CloudMotor[0].pout = 0;
@@ -902,56 +900,48 @@ void cloud_Control(void)
 			short int err_y, e_y, out_y;
 			float pout_y;
 
-			/* 拨轮上推 >1200 (或第一挡位里先上推过拨轮, 见 sync_lock_req) 锁定当前编码器角度为中心。
-			 * 支持校准流程: 第一挡位用摇杆调好云台角度 → 拨轮上推(>1200) → 切到第二挡位 → 自动锁定并保存。 */
-			if (RC_CtrlData.rc_wheel > 1200 || sync_lock_req)
+			/* 校准锁中心只允许从第一挡位发起:
+			 * 第一挡位用摇杆调好云台 → 拨轮上推>1200(置 sync_lock_req) → 切到第二挡位,
+			 * 进入第二挡位第一拍消费该请求, 锁定当前编码器角度为中心并掉电保存。
+			 * 第二挡位内拨轮上推/下拨只保留原有的"底盘封锁"作用, 不再触发锁定。 */
+			if (sync_lock_req)
 			{
-				if (!sync_lock_prev && (RC_CtrlData.rc_wheel > 1200 || sync_lock_req))
+				sync_lock_req = 0;
 				{
-					sync_lock_req = 0;
-					{
-						short int new_center = (short int)CloudMotorNowAngle[0];
-						short int dcenter = new_center - Sync_Center;
-						if (dcenter > 4096) dcenter -= 8192;
-						else if (dcenter < -4096) dcenter += 8192;
-						if (dcenter < 0) dcenter = -dcenter;
+					short int new_center = (short int)CloudMotorNowAngle[0];
+					short int dcenter = new_center - Sync_Center;
+					if (dcenter > 4096) dcenter -= 8192;
+					else if (dcenter < -4096) dcenter += 8192;
+					if (dcenter < 0) dcenter = -dcenter;
 
-						Sync_Lock_Cnt++;
-						if (dcenter >= SYNC_CENTER_SAVE_DIFF)
-						{
-							/* 中心确实变化才写Flash(擦写会阻塞CPU数百ms);
-							 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
-							Set_CAN1_Motor(0x200,0,0,0,0);
-							Set_CAN2_Motor(0x200,0,0,0,0);
-							Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
-							Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
-							delay_ms(2);
-							Sync_Save_Cnt++;
-							/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
-							if (Sync_Center_Save(new_center) == 0)
-								Sync_Center = new_center;
-							/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
-							 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
-							Dbus_DR16_Resync();
-							/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
-							pitch_offline_reset = 1;
-						}
-						else
-						{
-							/* 中心未明显变化(误拨/抖动): 只更新内存目标, 不擦写Flash、不阻塞控制 */
+					Sync_Lock_Cnt++;
+					if (dcenter >= SYNC_CENTER_SAVE_DIFF)
+					{
+						/* 中心确实变化才写Flash(擦写会阻塞CPU数百ms);
+						 * 先把底盘/云台电流清0, 避免冻结期间继续动作 */
+						Set_CAN1_Motor(0x200,0,0,0,0);
+						Set_CAN2_Motor(0x200,0,0,0,0);
+						Set_CAN1_CloudMotor(0x1FF,0,0,0,0);
+						Set_CAN2_CloudMotor(0x1FF,0,0,0,0);
+						delay_ms(2);
+						Sync_Save_Cnt++;
+						/* 掉电保存新的中心角度; 写Flash失败则保留旧中心 */
+						if (Sync_Center_Save(new_center) == 0)
 							Sync_Center = new_center;
-						}
-						sync_target = Sync_Center;
-						sync_iout = 0.0f;
+						/* Flash擦写期间CPU/中断停顿: 重新对齐DBUS接收, 否则恢复后可能解析出
+						 * 一帧错位数据(摇杆/挡位/拨轮全乱), 造成底盘轮子/Yaw短暂暴走 */
+						Dbus_DR16_Resync();
+						/* 冻结期间Pitch未更新且已发0: 恢复后斜坡从0起、保持目标重新捕获 */
+						pitch_offline_reset = 1;
 					}
+					else
+					{
+						/* 中心未明显变化: 只更新内存目标, 不擦写Flash、不阻塞控制 */
+						Sync_Center = new_center;
+					}
+					sync_target = Sync_Center;
+					sync_iout = 0.0f;
 				}
-				sync_lock_prev = 1;
-			}
-			else
-			{
-				if (sync_lock_prev && RC_CtrlData.rc_wheel <= 1200)
-					sync_lock_req = 0;	/* 拨轮回中后清掉待锁请求(避免旧请求残留) */
-				sync_lock_prev = 0;
 			}
 
 			if (sync_inited == 0)
